@@ -1,38 +1,31 @@
-PY			:= python3
-SRC_DIR		:= src
-VENV		:= .venv
-VENV_PY		:= $(VENV)/bin/python3
-VENV_PIP	:= $(VENV)/bin/pip
+.PHONY: install run debug lint lint-strict test clean fclean
 
-.PHONY: install run debug clean fclean lint lint-strict
-
-run: install
-	uv run $(PY) -m $(SRC_DIR)
+MYPY_FLAGS := --warn-return-any --warn-unused-ignores --ignore-missing-imports \
+	--disallow-untyped-defs --check-untyped-defs
 
 install:
-	$(PY) -m venv $(VENV)
-	$(VENV_PIP) install --upgrade pip
-	$(VENV_PIP) install uv
+	uv sync
+
+run: install
+	uv run python -m src
 
 debug: install
-	$(VENV_PY) -m pdb $(MAIN)
-
-clean:
-	find . \( -name "__pycache__" -o -name ".mypy_cache" \) -type d -exec rm -rf {} +
-
-fclean: clean
-	rm -rf $(VENV)
+	uv run python -m pdb -m src
 
 lint: install
-	$(VENV_PY) -m flake8 --exclude=$(VENV) .
-	$(VENV_PY) -m mypy . \
-		--exclude '$(VENV)' \
-		--warn-return-any \
-		--warn-unused-ignores \
-		--ignore-missing-imports \
-		--disallow-untyped-defs \
-		--check-untyped-defs
+	uv run flake8 src
+	uv run mypy src $(MYPY_FLAGS)
 
 lint-strict: install
-	$(VENV_PY) -m flake8 --exclude=$(VENV) .
-	$(VENV_PY) -m mypy . --exclude '$(VENV)' --strict
+	uv run flake8 src
+	uv run mypy src --strict
+
+test: install
+	uv run pytest
+
+clean:
+	find . \( -name "__pycache__" -o -name ".mypy_cache" -o -name ".pytest_cache" \) \
+		-type d -exec rm -rf {} +
+
+fclean: clean
+	rm -rf .venv
