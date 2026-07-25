@@ -168,6 +168,24 @@ class Pipeline(BaseModel):
         print(f"warning: {message}", file=sys.stderr)
 
 
+def _first_line(error: Exception, limit: int = 160) -> str:
+    """Condense an exception into one short line.
+
+    The libraries underneath raise messages several paragraphs long; a user
+    reading a failed run wants the first sentence of each attempt, not all of them.
+
+    Args:
+        error: The exception to describe.
+        limit: Maximum length of the result.
+
+    Returns:
+        The first line of the message, shortened if need be.
+    """
+    head = str(error).strip().splitlines()
+    text = head[0] if head else error.__class__.__name__
+    return text if len(text) <= limit else f"{text[:limit - 1]}…"
+
+
 def _coerce(definition: FunctionDefinition, parameters: Dict[str, Any]) -> Dict[str, Any]:
     """Give every argument the Python type its declaration calls for.
 
@@ -248,7 +266,7 @@ def _load_model(model_name: str, device: Optional[str], verbose: bool) -> Logits
         try:
             llm: LogitsProvider = Small_LLM_Model(model_name=model_name, **options)
         except Exception as error:
-            failures.append(f"{candidate or 'auto'}: {error}")
+            failures.append(f"{candidate or 'auto'}: {_first_line(error)}")
             continue
         if verbose:
             print(f"model '{model_name}' loaded on {candidate or 'auto'}", file=sys.stderr)

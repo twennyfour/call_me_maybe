@@ -6,10 +6,14 @@ The spec mandates the following invocation::
 """
 
 import argparse
+import sys
 from pathlib import Path
 from typing import Optional, Sequence
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+
+from .io_utils import InputError, OutputError, load_function_definitions, load_prompts, write_results
+from .pipeline import PipelineError, build_pipeline
 
 DEFAULT_FUNCTIONS_DEFINITION = Path("data/input/functions_definition.json")
 DEFAULT_INPUT = Path("data/input/function_calling_tests.json")
@@ -25,6 +29,7 @@ class RunConfig(BaseModel):
         input_path: Path to the JSON file holding the natural-language prompts.
         output_path: Path of the JSON array of function calls to write.
         model_name: Hugging Face identifier of the model to drive.
+        device: Device to pin the model to, or ``None`` to pick the best that works.
         verbose: Whether to report per-prompt progress on stderr.
     """
 
@@ -34,6 +39,7 @@ class RunConfig(BaseModel):
     input_path: Path = Field(default=DEFAULT_INPUT)
     output_path: Path = Field(default=DEFAULT_OUTPUT)
     model_name: str = Field(default=DEFAULT_MODEL, min_length=1)
+    device: Optional[str] = Field(default=None)
     verbose: bool = Field(default=False)
 
 
@@ -79,6 +85,13 @@ def build_parser() -> argparse.ArgumentParser:
         help=f"model identifier to use (default: {DEFAULT_MODEL})",
     )
     parser.add_argument(
+        "--device",
+        type=str,
+        default=None,
+        metavar="<device>",
+        help="device to run the model on, e.g. cpu or cuda:0 (default: the fastest that works)",
+    )
+    parser.add_argument(
         "-v",
         "--verbose",
         action="store_true",
@@ -101,7 +114,11 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> RunConfig:
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
-    """Run the program.
+    """Read the input files, answer every prompt, and write the results.
+
+    Every foreseeable failure is reported as one line on stderr; the catch-all
+    is there so that an unforeseen one is reported the same way rather than as a
+    traceback, since a crash counts as a non-functional program.
 
     Args:
         argv: Argument vector to parse; ``None`` means ``sys.argv[1:]``.
@@ -109,9 +126,33 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     Returns:
         Process exit status: ``0`` on success, non-zero on failure.
     """
-    config = parse_args(argv)
-    print(f"functions_definition: {config.functions_definition}")
-    print(f"input:                {config.input_path}")
-    print(f"output:               {config.output_path}")
-    print(f"model:                {config.model_name}")
+    try:
+        config = parse_args(argv)
+        definitions = load_function_definitions(config.functions_definition)
+        prompts = load_prompts(config.input_path)
+        pipeline = build_pipeline(definitions, config.model_name, config.device, config.verbose)
+        write_results(config.output_path, pipeline.run(prompts))
+    except (InputError, OutputError, PipelineError) as error:
+        return _fail(str(error))
+    except ValidationError as error:
+        return _fail(f"invalid configuration: {error.errors()[0]['msg']}")
+    except KeyboardInterrupt:
+        return _fail("interrupted")
+    except Exception as error:  # noqa: BLE001 - a crash would count as non-functional
+        return _fail(f"unexpected failure: {type(error).__name__}: {error}")
+
+    print(f"wrote {config.output_path}")
     return 0
+
+
+def _fail(message: str) -> int:
+    """Report a fatal problem on stderr.
+
+    Args:
+        message: Explanation to show the user.
+
+    Returns:
+        The exit status to return from :func:`main`.
+    """
+    print(f"error: {message}", file=sys.stderr)
+    return 1
