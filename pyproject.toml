@@ -1,7 +1,7 @@
 [project]
 name = "call_me_maybe"
 version = "0.1.0"
-description = "Function calling in LLMs via constrained decoding"
+description = "mleitao's call_me_maybe project"
 requires-python = ">=3.10"
 dependencies = [
     "numpy>=1.26",
@@ -14,9 +14,8 @@ llm-sdk = { path = "llm_sdk", editable = true }
 
 [dependency-groups]
 dev = [
-    "flake8>=7.0",
-    "mypy>=1.8",
-    "pytest>=8.0",
+    "flake8",
+    "mypy",
 ]
 
 [tool.uv]
