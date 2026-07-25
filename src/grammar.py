@@ -9,9 +9,11 @@ the generated function name to be one of the declared ones.
 
 :class:`JsonValueConstraint` is a pushdown automaton accepting exactly one JSON
 value of a declared type, nested arrays and objects included. The declared type
-does real work: ``integer`` refuses a decimal point, while ``number`` refuses to
-stop before it has seen one, so a parameter typed ``number`` can only ever come
-out as ``2.0`` and never as ``2``.
+does real work: a parameter typed ``string`` can only open with a quote, and one
+typed ``integer`` refuses a decimal point outright. A ``number`` accepts either
+an integer or a decimal literal, exactly as the subject describes; turning the
+former into a float is the caller's job, and demanding a decimal point here
+would only strand the model when it wants to write ``16`` and stop.
 
 Both expose the same three operations, so the decoder is written once against
 :class:`Constraint`. States are immutable, which lets the decoder probe a
@@ -19,7 +21,7 @@ candidate token and throw the resulting state away at no cost.
 """
 
 import json
-from typing import Any, Dict, List, Optional, Protocol, Tuple
+from typing import Any, Dict, FrozenSet, List, Optional, Protocol, Tuple
 
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, model_validator
 
@@ -48,6 +50,9 @@ _OPEN_ARRAY = ord("[")
 _CLOSE_ARRAY = ord("]")
 _OPEN_OBJECT = ord("{")
 _CLOSE_OBJECT = ord("}")
+
+_WHITESPACE = frozenset(b" \t\n\r")
+_MAX_GAP_WHITESPACE = 8
 
 _DIGITS = frozenset(b"0123456789")
 _HEX_DIGITS = frozenset(b"0123456789abcdefABCDEF")
@@ -239,6 +244,12 @@ class TemplateConstraint(BaseModel):
     Generating the object as a whole is what makes a number's end unambiguous,
     since the ``,`` or ``}`` that follows it is itself part of the skeleton.
 
+    Wherever JSON tolerates whitespace the skeleton tolerates it too, which
+    matters more than it sounds: a model writes ``{"a": 2.0}``, and a skeleton
+    refusing that single space would reject the token it overwhelmingly wants
+    and leave only badly-scored ones behind. Whitespace is refused inside the
+    quoted key names, where it would change the key.
+
     Attributes:
         literals: The fixed segments; there is always one more than there are
             holes, as a hole sits between two literals.
@@ -253,6 +264,7 @@ class TemplateConstraint(BaseModel):
     max_string_bytes: Optional[int] = Field(default=None, ge=1)
 
     _values: List[JsonValueConstraint] = PrivateAttr(default_factory=list)
+    _spaceable: List[FrozenSet[int]] = PrivateAttr(default_factory=list)
 
     @model_validator(mode="after")
     def _check_shape(self) -> "TemplateConstraint":
@@ -278,6 +290,7 @@ class TemplateConstraint(BaseModel):
             JsonValueConstraint(json_type=declared, max_string_bytes=self.max_string_bytes)
             for declared in self.types
         ]
+        self._spaceable = [_spaceable_offsets(literal) for literal in self.literals]
 
     @classmethod
     def for_parameters(
@@ -310,49 +323,91 @@ class TemplateConstraint(BaseModel):
         """Return the state expecting the first byte of the skeleton.
 
         Returns:
-            The initial ``(segment, offset, value state)`` triple.
+            The initial ``(segment, offset, value state, whitespace run)`` tuple.
         """
-        return (0, 0, None)
+        return (0, 0, None, 0)
 
     def advance(self, state: Any, byte: int) -> Optional[Any]:
         """Return the state reached by emitting *byte*.
 
         Args:
-            state: Current ``(segment, offset, value state)`` triple.
+            state: Current ``(segment, offset, value state, whitespace run)`` tuple.
             byte: Byte to emit.
 
         Returns:
-            The resulting triple, or ``None`` if the byte leaves the skeleton.
+            The resulting tuple, or ``None`` if the byte leaves the skeleton.
         """
-        index, offset, inner = state
+        index, offset, inner, blanks = state
         while True:
             if inner is None:
+                if self._accepts_blank(byte, blanks) and offset in self._spaceable[index]:
+                    return (index, offset, None, blanks + 1)
                 literal = self.literals[index]
                 if offset >= len(literal) or byte != literal[offset]:
                     return None
                 offset += 1
                 if offset == len(literal) and index < len(self._values):
-                    return (index, offset, self._values[index].start())
-                return (index, offset, None)
+                    return (index, offset, self._values[index].start(), 0)
+                return (index, offset, None, 0)
 
-            advanced = self._values[index].advance(inner, byte)
+            value = self._values[index]
+            if self._accepts_blank(byte, blanks) and inner == value.start():
+                return (index, offset, inner, blanks + 1)
+            advanced = value.advance(inner, byte)
             if advanced is not None:
-                return (index, offset, advanced)
-            if not self._values[index].is_complete(inner):
+                return (index, offset, advanced, 0)
+            if not value.is_complete(inner):
                 return None
-            index, offset, inner = index + 1, 0, None
+            index, offset, inner, blanks = index + 1, 0, None, 0
 
     def is_complete(self, state: Any) -> bool:
         """Tell whether the whole skeleton has been emitted.
 
         Args:
-            state: Current ``(segment, offset, value state)`` triple.
+            state: Current ``(segment, offset, value state, whitespace run)`` tuple.
 
         Returns:
             ``True`` if the closing literal is finished.
         """
-        index, offset, inner = state
+        index, offset, inner, _ = state
         return inner is None and index == len(self.literals) - 1 and offset == len(self.literals[index])
+
+    @staticmethod
+    def _accepts_blank(byte: int, blanks: int) -> bool:
+        """Tell whether one more whitespace byte may be inserted here.
+
+        The run is bounded so that a model which keeps choosing newlines runs
+        out of room rather than out of its token budget.
+
+        Args:
+            byte: Byte being emitted.
+            blanks: Length of the whitespace run already inserted at this point.
+
+        Returns:
+            ``True`` if the byte is whitespace and the run may still grow.
+        """
+        return byte in _WHITESPACE and blanks < _MAX_GAP_WHITESPACE
+
+
+def _spaceable_offsets(literal: bytes) -> FrozenSet[int]:
+    """List the offsets of *literal* where whitespace may be inserted.
+
+    Args:
+        literal: A fixed segment of a skeleton, such as ``,"rate":``.
+
+    Returns:
+        Every offset that does not fall inside a quoted key name.
+    """
+    offsets = set()
+    inside = False
+    for offset, char in enumerate(literal):
+        if not inside:
+            offsets.add(offset)
+        if char == _QUOTE:
+            inside = not inside
+    if not inside:
+        offsets.add(len(literal))
+    return frozenset(offsets)
 
 
 def _advance(state: State, byte: int) -> Optional[State]:
@@ -445,9 +500,8 @@ def _start_value(stack: State, declared: Optional[JsonType], byte: int, limit: O
         return stack + ((_LITERAL, b"null", 1),)
     if byte == _MINUS or byte in _DIGITS:
         if declared is None or declared in (JsonType.NUMBER, JsonType.INTEGER):
-            requires_dot = declared is JsonType.NUMBER
             allows_dot = declared is not JsonType.INTEGER
-            empty = (_NUMBER, requires_dot, allows_dot, False, 0, False, False, 0)
+            empty = (_NUMBER, allows_dot, False, 0, False, False, 0)
             return _advance_number(stack, empty, byte)
     return None
 
@@ -517,28 +571,26 @@ def _advance_number(stack: State, frame: Tuple[Any, ...], byte: int) -> Optional
         The stack with the updated number frame, or ``None`` if *byte* does not
         belong to the literal.
     """
-    _, requires_dot, allows_dot, signed, integer_digits, leading_zero, dotted, fraction_digits = frame
+    _, allows_dot, signed, integer_digits, leading_zero, dotted, fraction_digits = frame
 
     if byte == _MINUS:
         if signed or integer_digits or dotted:
             return None
-        return stack + ((_NUMBER, requires_dot, allows_dot, True, 0, False, False, 0),)
+        return stack + ((_NUMBER, allows_dot, True, 0, False, False, 0),)
 
     if byte in _DIGITS:
         if dotted:
             grown = fraction_digits + 1
-            updated = (_NUMBER, requires_dot, allows_dot, signed, integer_digits, leading_zero, True, grown)
-            return stack + (updated,)
+            return stack + ((_NUMBER, allows_dot, signed, integer_digits, leading_zero, True, grown),)
         if leading_zero:
             return None
         starts_with_zero = integer_digits == 0 and byte == _ZERO
-        updated = (_NUMBER, requires_dot, allows_dot, signed, integer_digits + 1, starts_with_zero, False, 0)
-        return stack + (updated,)
+        return stack + ((_NUMBER, allows_dot, signed, integer_digits + 1, starts_with_zero, False, 0),)
 
     if byte == _DOT:
         if not allows_dot or dotted or integer_digits == 0:
             return None
-        return stack + ((_NUMBER, requires_dot, allows_dot, signed, integer_digits, leading_zero, True, 0),)
+        return stack + ((_NUMBER, allows_dot, signed, integer_digits, leading_zero, True, 0),)
 
     return None
 
@@ -552,12 +604,10 @@ def _is_number_complete(frame: Tuple[Any, ...]) -> bool:
     Returns:
         ``True`` if the literal may end here.
     """
-    _, requires_dot, _, _, integer_digits, _, dotted, fraction_digits = frame
+    _, _, _, integer_digits, _, dotted, fraction_digits = frame
     if integer_digits == 0:
         return False
-    if dotted and fraction_digits == 0:
-        return False
-    return not (requires_dot and not dotted)
+    return not (dotted and fraction_digits == 0)
 
 
 def _advance_array(stack: State, position: str, byte: int, limit: Optional[int]) -> Optional[State]:
