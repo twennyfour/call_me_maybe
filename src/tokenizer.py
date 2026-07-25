@@ -172,6 +172,17 @@ class BpeTokenizer(BaseModel):
         """
         return self._token_bytes.get(token_id, b"")
 
+    def emitting_tokens(self) -> List[Tuple[int, bytes]]:
+        """Return every token that appends text, paired with the bytes it appends.
+
+        Special tokens are left out: they emit nothing, so a decoder driving
+        generation byte by byte can never make progress with them.
+
+        Returns:
+            Pairs of token id and emitted bytes.
+        """
+        return [(token_id, data) for token_id, data in self._token_bytes.items() if data]
+
     def special_id(self, text: str) -> Optional[int]:
         """Return the id of a special token such as ``<|im_end|>``.
 
