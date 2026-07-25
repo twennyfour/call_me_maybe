@@ -7,7 +7,7 @@ ARGS				?=
 .PHONY: install run debug lint lint-strict clean fclean
 
 install:
-	curl -LsSf https://astral.sh/uv/install.sh | sh
+	@command -v $(UV) >/dev/null 2>&1 || curl -LsSf https://astral.sh/uv/install.sh | sh
 	mkdir -p $(HOME_OR_SGOINFRE)/.venv
 	mkdir -p $(HOME_OR_SGOINFRE)/.cache/uv
 	mkdir -p $(HOME_OR_SGOINFRE)/.cache/huggingface
@@ -24,10 +24,13 @@ lint: install
 	$(UV_ENV) $(UV) run mypy . --warn-return-any --warn-unused-ignores --ignore-missing-imports --disallow-untyped-defs --check-untyped-defs
 
 lint-strict: install
-	$(UV_ENV) $(UV) run flake8 src
-	$(UV_ENV) $(UV) run mypy src --strict
+	$(UV_ENV) $(UV) run flake8 .
+	$(UV_ENV) $(UV) run mypy . --strict
 
 clean:
 	find . -type d -name "__pycache__" -exec rm -rf {} +
 	find . -type d -name ".mypy_cache" -exec rm -rf {} +
 	rm -rf data/output
+
+fclean: clean
+	rm -rf $(HOME_OR_SGOINFRE)/projects/call_me_maybe/.venv
