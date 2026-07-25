@@ -1,31 +1,33 @@
-.PHONY: install run debug lint lint-strict test clean fclean
+UV 					:= $(HOME)/.local/bin/uv
+HOME_OR_SGOINFRE	:= $(shell [ -d /sgoinfre/$(USER) ] && echo /sgoinfre/$(USER) || echo $(HOME))
+UV_ENV				:= UV_CACHE_DIR=$(HOME_OR_SGOINFRE)/.cache/uv UV_PROJECT_ENVIRONMENT=$(HOME_OR_SGOINFRE)/projects/call_me_maybe/.venv HF_HOME=$(HOME_OR_SGOINFRE)/.cache/huggingface
 
-MYPY_FLAGS := --warn-return-any --warn-unused-ignores --ignore-missing-imports \
-	--disallow-untyped-defs --check-untyped-defs
+ARGS				?=
+
+.PHONY: install run debug lint lint-strict clean fclean
 
 install:
-	uv sync
+	curl -LsSf https://astral.sh/uv/install.sh | sh
+	mkdir -p $(HOME_OR_SGOINFRE)/.venv
+	mkdir -p $(HOME_OR_SGOINFRE)/.cache/uv
+	mkdir -p $(HOME_OR_SGOINFRE)/.cache/huggingface
+	$(UV_ENV) $(UV) sync
 
 run: install
-	uv run python -m src
+	$(UV_ENV) $(UV) run python -B -m src $(ARGS)
 
 debug: install
-	uv run python -m pdb -m src
+	$(UV_ENV) $(UV) run python -B -m pdb -m src
 
 lint: install
-	uv run flake8 src
-	uv run mypy src $(MYPY_FLAGS)
+	$(UV_ENV) $(UV) run flake8 .
+	$(UV_ENV) $(UV) run mypy . --warn-return-any --warn-unused-ignores --ignore-missing-imports --disallow-untyped-defs --check-untyped-defs
 
 lint-strict: install
-	uv run flake8 src
-	uv run mypy src --strict
-
-test: install
-	uv run pytest
+	$(UV_ENV) $(UV) run flake8 src
+	$(UV_ENV) $(UV) run mypy src --strict
 
 clean:
-	find . \( -name "__pycache__" -o -name ".mypy_cache" -o -name ".pytest_cache" \) \
-		-type d -exec rm -rf {} +
-
-fclean: clean
-	rm -rf .venv
+	find . -type d -name "__pycache__" -exec rm -rf {} +
+	find . -type d -name ".mypy_cache" -exec rm -rf {} +
+	rm -rf data/output
