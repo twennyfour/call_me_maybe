@@ -11,7 +11,8 @@ logits plus the byte string each token would emit, as :class:`LogitsProvider`
 and :class:`~src.tokenizer.BpeTokenizer` provide them.
 """
 
-from typing import Any, List, Optional, Protocol, Sequence, runtime_checkable
+import sys
+from typing import Any, List, Optional, Protocol, Sequence, Tuple, runtime_checkable
 
 import numpy as np
 from numpy.typing import NDArray
@@ -44,6 +45,8 @@ class ConstrainedDecoder(BaseModel):
         top_k: How many of the best-scoring tokens to test before falling back
             to the whole vocabulary. The fallback makes the shortcut exact.
         max_new_tokens: Safety bound on the length of one generation.
+        trace: Whether to report each step on stderr, showing what the model
+            wanted, what the constraint allowed, and what was chosen.
     """
 
     model_config = ConfigDict(arbitrary_types_allowed=True, frozen=True)
@@ -52,6 +55,7 @@ class ConstrainedDecoder(BaseModel):
     tokenizer: BpeTokenizer
     top_k: int = Field(default=256, ge=1)
     max_new_tokens: int = Field(default=128, ge=1)
+    trace: bool = False
 
     _by_first_byte: List[NDArray[np.int64]] = PrivateAttr(default_factory=list)
 
@@ -88,12 +92,12 @@ class ConstrainedDecoder(BaseModel):
         state = constraint.start()
         emitted = bytearray()
 
-        for _ in range(self.max_new_tokens):
+        for step in range(self.max_new_tokens):
             if constraint.is_complete(state):
                 return bytes(emitted)
 
             logits = np.asarray(self.llm.get_logits_from_input_ids(context), dtype=np.float64)
-            token_id = self._select_token(logits, constraint, state)
+            token_id = self._select_token(logits, constraint, state, step)
             if token_id is None:
                 raise DecoderError("no vocabulary token can continue the required structure")
 
@@ -110,7 +114,13 @@ class ConstrainedDecoder(BaseModel):
             raise DecoderError(f"structure still unfinished after {self.max_new_tokens} tokens")
         return bytes(emitted)
 
-    def _select_token(self, logits: NDArray[np.float64], constraint: Constraint, state: Any) -> Optional[int]:
+    def _select_token(
+        self,
+        logits: NDArray[np.float64],
+        constraint: Constraint,
+        state: Any,
+        step: int = 0,
+    ) -> Optional[int]:
         """Pick the highest-scoring token that keeps the structure valid.
 
         Only the ``top_k`` best-scoring tokens are examined first. That shortcut
@@ -123,6 +133,7 @@ class ConstrainedDecoder(BaseModel):
             logits: Raw next-token scores.
             constraint: Structure being enforced.
             state: Current constraint state.
+            step: Index of this step, reported when tracing.
 
         Returns:
             The chosen token id, or ``None`` if the vocabulary holds no legal token.
@@ -130,10 +141,44 @@ class ConstrainedDecoder(BaseModel):
         bound = min(self.top_k, int(logits.shape[0]))
         shortlist = np.argpartition(-logits, bound - 1)[:bound]
 
-        chosen = self._masked_argmax(logits, shortlist, constraint, state)
-        if chosen is not None:
-            return chosen
-        return self._masked_argmax(logits, self._plausible_tokens(constraint, state), constraint, state)
+        chosen, masked = self._masked_argmax(logits, shortlist, constraint, state)
+        if chosen is None:
+            widened = self._plausible_tokens(constraint, state)
+            chosen, masked = self._masked_argmax(logits, widened, constraint, state)
+        if self.trace:
+            self._report(step, logits, masked, chosen)
+        return chosen
+
+    def _report(
+        self,
+        step: int,
+        logits: NDArray[np.float64],
+        masked: NDArray[np.float64],
+        chosen: Optional[int],
+    ) -> None:
+        """Show what the model wanted, what survived masking, and what was picked.
+
+        Args:
+            step: Index of this generation step.
+            logits: Raw next-token scores.
+            masked: The same scores with every illegal token set to ``-inf``.
+            chosen: The selected token id, if there was one.
+        """
+        def describe(token_id: int, scores: NDArray[np.float64]) -> str:
+            piece = self.tokenizer.token_bytes(int(token_id)).decode("utf-8", errors="replace")
+            return f"{piece!r}({scores[token_id]:.1f})"
+
+        legal = int(np.isfinite(masked).sum())
+        wanted = np.argsort(-logits)[:3]
+        allowed = np.argsort(-masked)[:3] if legal else np.empty(0, dtype=np.int64)
+        picked = describe(chosen, logits) if chosen is not None else "<none>"
+        print(
+            f"  step {step:>3}  picked {picked:<24}"
+            f"  legal {legal:>6}/{logits.shape[0]}"
+            f"  model wanted {' '.join(describe(int(t), logits) for t in wanted)}"
+            f"  allowed {' '.join(describe(int(t), logits) for t in allowed[:legal])}",
+            file=sys.stderr,
+        )
 
     def _plausible_tokens(self, constraint: Constraint, state: Any) -> NDArray[np.int64]:
         """List every token whose first byte the constraint would accept.
@@ -160,7 +205,7 @@ class ConstrainedDecoder(BaseModel):
         candidates: NDArray[np.int64],
         constraint: Constraint,
         state: Any,
-    ) -> Optional[int]:
+    ) -> Tuple[Optional[int], NDArray[np.float64]]:
         """Mask out every illegal candidate, then take the best of the rest.
 
         Args:
@@ -170,7 +215,8 @@ class ConstrainedDecoder(BaseModel):
             state: Current constraint state.
 
         Returns:
-            The best legal token id, or ``None`` if none of the candidates is legal.
+            The best legal token id and the masked scores it was chosen from;
+            the id is ``None`` when no candidate is legal.
         """
         masked = np.full(logits.shape, -np.inf, dtype=np.float64)
         legal = False
@@ -183,6 +229,4 @@ class ConstrainedDecoder(BaseModel):
                 masked[index] = logits[index]
                 legal = True
 
-        if not legal:
-            return None
-        return int(np.argmax(masked))
+        return (int(np.argmax(masked)) if legal else None, masked)

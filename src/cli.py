@@ -31,6 +31,7 @@ class RunConfig(BaseModel):
         model_name: Hugging Face identifier of the model to drive.
         device: Device to pin the model to, or ``None`` to pick the best that works.
         verbose: Whether to report per-prompt progress on stderr.
+        trace: Whether to report every generation step on stderr.
     """
 
     model_config = ConfigDict(extra="forbid", frozen=True, protected_namespaces=())
@@ -41,6 +42,7 @@ class RunConfig(BaseModel):
     model_name: str = Field(default=DEFAULT_MODEL, min_length=1)
     device: Optional[str] = Field(default=None)
     verbose: bool = Field(default=False)
+    trace: bool = Field(default=False)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -97,6 +99,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="report per-prompt progress on stderr",
     )
+    parser.add_argument(
+        "--trace",
+        action="store_true",
+        help="show every generation step: what the model wanted, what the constraint allowed",
+    )
     return parser
 
 
@@ -130,7 +137,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         config = parse_args(argv)
         definitions = load_function_definitions(config.functions_definition)
         prompts = load_prompts(config.input_path)
-        pipeline = build_pipeline(definitions, config.model_name, config.device, config.verbose)
+        pipeline = build_pipeline(
+            definitions, config.model_name, config.device, config.verbose, config.trace
+        )
         write_results(config.output_path, pipeline.run(prompts))
     except (InputError, OutputError, PipelineError) as error:
         return _fail(str(error))

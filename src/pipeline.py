@@ -23,7 +23,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from .decoder import ConstrainedDecoder, LogitsProvider
 from .grammar import ChoiceConstraint, TemplateConstraint
 from .models import FunctionCall, FunctionDefinition, JsonType
-from .prompting import arguments_prompt, selection_prompt
+from .prompting import ChatLayout, arguments_prompt, selection_prompt
 from .tokenizer import BpeTokenizer, TokenizerError
 
 DEFAULT_MAX_STRING_BYTES = 512
@@ -56,6 +56,7 @@ class Pipeline(BaseModel):
     Attributes:
         decoder: Constrained generation loop to drive.
         definitions: Functions the model may choose from.
+        layout: How this model expects a conversation to be written out.
         max_string_bytes: Length after which a generated string must close.
         verbose: Whether to report progress on stderr.
     """
@@ -64,6 +65,7 @@ class Pipeline(BaseModel):
 
     decoder: ConstrainedDecoder
     definitions: List[FunctionDefinition] = Field(min_length=1)
+    layout: ChatLayout = Field(default_factory=ChatLayout)
     max_string_bytes: int = Field(default=DEFAULT_MAX_STRING_BYTES, ge=1)
     verbose: bool = False
 
@@ -100,7 +102,7 @@ class Pipeline(BaseModel):
         """
         definition = self.definitions[0]
         try:
-            chosen = self._generate(selection_prompt(self.definitions, prompt), self._name_constraint())
+            chosen = self._generate(selection_prompt(self.definitions, prompt, self.layout), self._name_constraint())
             definition = self._definition_named(chosen.decode("utf-8")) or definition
         except Exception as error:  # noqa: BLE001 - one bad prompt must not end the run
             self._warn(f"could not choose a function for {prompt!r}: {_first_line(error)}")
@@ -108,7 +110,7 @@ class Pipeline(BaseModel):
 
         constraint = TemplateConstraint.for_parameters(definition.parameters, self.max_string_bytes)
         try:
-            emitted = self._generate(arguments_prompt(definition, prompt), constraint)
+            emitted = self._generate(arguments_prompt(definition, prompt, self.layout), constraint)
             parameters = json.loads(emitted.decode("utf-8"))
         except Exception as error:  # noqa: BLE001 - fall back to a typed placeholder instead
             self._warn(f"could not extract arguments for {prompt!r}: {_first_line(error)}")
@@ -219,6 +221,7 @@ def build_pipeline(
     model_name: str,
     device: Optional[str] = None,
     verbose: bool = False,
+    trace: bool = False,
 ) -> Pipeline:
     """Load the model and its vocabulary, and assemble a ready pipeline.
 
@@ -228,6 +231,7 @@ def build_pipeline(
         device: Device to pin the model to, or ``None`` to try the fastest
             one available and fall back until one works.
         verbose: Whether the pipeline should report progress.
+        trace: Whether the decoder should report every generation step.
 
     Returns:
         The assembled pipeline.
@@ -237,8 +241,18 @@ def build_pipeline(
     """
     llm = _load_model(model_name, device, verbose)
     tokenizer = _load_tokenizer(llm)
-    decoder = ConstrainedDecoder(llm=llm, tokenizer=tokenizer, max_new_tokens=DEFAULT_MAX_NEW_TOKENS)
-    return Pipeline(decoder=decoder, definitions=definitions, verbose=verbose)
+    decoder = ConstrainedDecoder(
+        llm=llm,
+        tokenizer=tokenizer,
+        max_new_tokens=DEFAULT_MAX_NEW_TOKENS,
+        trace=trace,
+    )
+    layout = ChatLayout.for_tokenizer(tokenizer)
+    if verbose:
+        style = "chat markers" if layout.turn_start else "plain text"
+        thinking = " with an empty reasoning block" if layout.prelude else ""
+        print(f"prompting this model with {style}{thinking}", file=sys.stderr)
+    return Pipeline(decoder=decoder, definitions=definitions, layout=layout, verbose=verbose)
 
 
 def _load_model(model_name: str, device: Optional[str], verbose: bool) -> LogitsProvider:
