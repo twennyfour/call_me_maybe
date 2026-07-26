@@ -13,7 +13,7 @@ import numpy as np
 from src.decoder import ConstrainedDecoder
 from src.models import FunctionDefinition, JsonType, ParameterDefinition
 from src.pipeline import Pipeline, _coerce
-from src.prompting import arguments_prompt, selection_prompt
+from src.prompting import ChatLayout, arguments_prompt, selection_prompt
 from src.tokenizer import BpeTokenizer
 
 
@@ -195,3 +195,50 @@ def test_prompts_are_laid_out_as_a_chat_turn(definitions: List[FunctionDefinitio
     rendered = selection_prompt(definitions, "hello")
     assert rendered.count("<|im_start|>") == 3
     assert rendered.endswith("<|im_start|>assistant\n<think>\n\n</think>\n\n")
+
+
+def test_layout_uses_chat_markers_when_the_model_declares_them() -> None:
+    """A model that learnt the markers should be addressed with them."""
+    known = {"<|im_start|>": 1, "<|im_end|>": 2, "<think>": 3, "</think>": 4}
+    speaker = BpeTokenizer(vocab={"a": 0}, special_tokens=known)
+    layout = ChatLayout.for_tokenizer(speaker)
+    assert layout.turn_start == "<|im_start|>"
+    assert layout.prelude == "<think>\n\n</think>\n\n"
+    assert layout.render("rules", "question").endswith("<|im_start|>assistant\n<think>\n\n</think>\n\n")
+
+
+def test_layout_drops_the_reasoning_block_for_a_model_without_one() -> None:
+    """Only some models open their turn with an empty reasoning block."""
+    speaker = BpeTokenizer(vocab={"a": 0}, special_tokens={"<|im_start|>": 1, "<|im_end|>": 2})
+    layout = ChatLayout.for_tokenizer(speaker)
+    assert layout.turn_start == "<|im_start|>"
+    assert layout.prelude == ""
+    assert layout.render("rules", "question").endswith("<|im_start|>assistant\n")
+
+
+def test_layout_falls_back_to_plain_text(tokenizer: BpeTokenizer) -> None:
+    """Markers a model never learnt would reach it as literal text, so are dropped.
+
+    Args:
+        tokenizer: Vocabulary fixture, which declares no chat markers.
+    """
+    layout = ChatLayout.for_tokenizer(tokenizer)
+    assert layout.turn_start == ""
+    rendered = layout.render("rules", "question")
+    assert "<|im_start|>" not in rendered
+    assert "question" in rendered and rendered.endswith("Answer: ")
+
+
+def test_the_pipeline_uses_the_layout_it_was_given(
+    tokenizer: BpeTokenizer, definitions: List[FunctionDefinition]
+) -> None:
+    """Choosing a layout is pointless unless the prompts actually use it.
+
+    Args:
+        tokenizer: Vocabulary fixture.
+        definitions: Function declarations fixture.
+    """
+    plain = ChatLayout(turn_start="", turn_end="", prelude="")
+    decoder = ConstrainedDecoder(llm=RandomLogits(tokenizer.vocab_size), tokenizer=tokenizer, max_new_tokens=200)
+    pipeline = Pipeline(decoder=decoder, definitions=definitions, layout=plain, max_string_bytes=24)
+    assert pipeline.run(["Greet shrek"])[0].name in {definition.name for definition in definitions}
