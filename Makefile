@@ -4,7 +4,7 @@ UV_ENV				:= UV_CACHE_DIR=$(HOME_OR_SGOINFRE)/.cache/uv UV_PROJECT_ENVIRONMENT=$
 
 ARGS				?=
 
-.PHONY: install run debug lint lint-strict clean fclean
+.PHONY: install run debug lint lint-strict clean fclean test
 
 install:
 	@command -v $(UV) >/dev/null 2>&1 || curl -LsSf https://astral.sh/uv/install.sh | sh
@@ -34,3 +34,6 @@ clean:
 
 fclean: clean
 	rm -rf $(HOME_OR_SGOINFRE)/projects/call_me_maybe/.venv
+
+test: install
+	$(UV_ENV) $(UV) run pytest
