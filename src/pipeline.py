@@ -8,7 +8,8 @@ still only ever have the declared shape and types.
 
 Nothing here can raise its way out: a request the model cannot answer falls back
 to a well-typed placeholder call, because the output file must hold one entry per
-prompt no matter what.
+prompt no matter what. That net is deliberately wide, since a GPU running out of
+memory half way through should cost one prompt rather than the other ten.
 """
 
 import json
@@ -19,7 +20,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from .decoder import ConstrainedDecoder, DecoderError, LogitsProvider
+from .decoder import ConstrainedDecoder, LogitsProvider
 from .grammar import ChoiceConstraint, TemplateConstraint
 from .models import FunctionCall, FunctionDefinition, JsonType
 from .prompting import arguments_prompt, selection_prompt
@@ -101,16 +102,16 @@ class Pipeline(BaseModel):
         try:
             chosen = self._generate(selection_prompt(self.definitions, prompt), self._name_constraint())
             definition = self._definition_named(chosen.decode("utf-8")) or definition
-        except (DecoderError, UnicodeDecodeError) as error:
-            self._warn(f"could not choose a function for {prompt!r}: {error}")
+        except Exception as error:  # noqa: BLE001 - one bad prompt must not end the run
+            self._warn(f"could not choose a function for {prompt!r}: {_first_line(error)}")
             return self._placeholder(prompt, definition)
 
         constraint = TemplateConstraint.for_parameters(definition.parameters, self.max_string_bytes)
         try:
             emitted = self._generate(arguments_prompt(definition, prompt), constraint)
             parameters = json.loads(emitted.decode("utf-8"))
-        except (DecoderError, UnicodeDecodeError, json.JSONDecodeError) as error:
-            self._warn(f"could not extract arguments for {prompt!r}: {error}")
+        except Exception as error:  # noqa: BLE001 - fall back to a typed placeholder instead
+            self._warn(f"could not extract arguments for {prompt!r}: {_first_line(error)}")
             return self._placeholder(prompt, definition)
 
         return FunctionCall(prompt=prompt, name=definition.name, parameters=_coerce(definition, parameters))
