@@ -1,5 +1,4 @@
-UV_DIR					:= uv
-UV 						:= $(UV_DIR)/uv
+UV 						:= $(HOME)/.local/bin/uv
 
 UV_PROJECT_ENVIRONMENT	:= .venv
 CACHE_DIR				:= .cache
@@ -13,7 +12,7 @@ ARGS					?=
 .PHONY: install run debug lint lint-strict clean fclean test
 
 install:
-	@command -v $(UV) >/dev/null 2>&1 || curl -LsSf https://astral.sh/uv/install.sh | env UV_UNMANAGED_INSTALL="$(UV_DIR)" sh
+	@command -v $(UV) >/dev/null 2>&1 || curl -LsSf https://astral.sh/uv/install.sh | sh
 	mkdir -p $(UV_PROJECT_ENVIRONMENT)
 	mkdir -p $(UV_CACHE_DIR)
 	mkdir -p $(HF_HOME)
@@ -42,7 +41,6 @@ clean:
 fclean: clean
 	rm -rf $(UV_PROJECT_ENVIRONMENT)
 	rm -rf $(CACHE_DIR)
-	rm -rf $(UV_DIR)
 
 test: install
 	$(UV_ENV) $(UV) run pytest
