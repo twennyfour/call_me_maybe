@@ -29,7 +29,7 @@ testpaths = ["tests"]
 pythonpath = ["."]
 
 [tool.mypy]
-exclude = ['^llm_sdk/', '^\.venv/']
+exclude = ['^llm_sdk/', '^\.venv/', '^\.cache/']
 
 [[tool.mypy.overrides]]
 module = "llm_sdk.*"

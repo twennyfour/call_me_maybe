@@ -1,3 +1,3 @@
 [flake8]
-extend-exclude = .venv,llm_sdk,data
+extend-exclude = .venv,llm_sdk,data,.cache
 max-line-length = 120
