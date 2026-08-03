@@ -1,21 +1,19 @@
-UV 						:= $(HOME)/.local/bin/uv
+UV 				:= $(HOME)/.local/bin/uv
+UV_PROJECT_ENV	:= .venv
+CACHE_DIR		:= .cache
+UV_CACHE_DIR	:= $(CACHE_DIR)/uv
+HF_CACHE_DIR	:= $(CACHE_DIR)/huggingface
+UV_ENV			:= UV_CACHE_DIR=$(UV_CACHE_DIR) UV_PROJECT_ENVIRONMENT=$(UV_PROJECT_ENVIRONMENT) HF_HOME=$(HF_CACHE_DIR)
 
-UV_PROJECT_ENVIRONMENT	:= .venv
-CACHE_DIR				:= .cache
-UV_CACHE_DIR			:= $(CACHE_DIR)/uv
-HF_HOME					:= $(CACHE_DIR)/huggingface
-
-UV_ENV					:= UV_CACHE_DIR=$(UV_CACHE_DIR) UV_PROJECT_ENVIRONMENT=$(UV_PROJECT_ENVIRONMENT) HF_HOME=$(HF_HOME)
-
-ARGS					?=
+ARGS			?=
 
 .PHONY: install run debug lint lint-strict clean fclean test
 
 install:
 	@command -v $(UV) >/dev/null 2>&1 || curl -LsSf https://astral.sh/uv/install.sh | sh
-	mkdir -p $(UV_PROJECT_ENVIRONMENT)
+	mkdir -p $(UV_PROJECT_ENV)
 	mkdir -p $(UV_CACHE_DIR)
-	mkdir -p $(HF_HOME)
+	mkdir -p $(HF_CACHE_DIR)
 	$(UV_ENV) $(UV) sync
 
 run: install
@@ -39,7 +37,7 @@ clean:
 	rm -rf data/output
 
 fclean: clean
-	rm -rf $(UV_PROJECT_ENVIRONMENT)
+	rm -rf $(UV_PROJECT_ENV)
 	rm -rf $(CACHE_DIR)
 
 test: install
