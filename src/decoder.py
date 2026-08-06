@@ -77,6 +77,13 @@ class ConstrainedDecoder(BaseModel):
     def generate(self, prompt_ids: Sequence[int], constraint: Constraint) -> bytes:
         """Generate the bytes of one complete, constraint-satisfying answer.
 
+        A finished structure is not always a finished answer: when one function
+        name is a prefix of another, ``fn_get`` is complete and ``fn_get_square_root``
+        is still reachable, and stopping at the first would silently hide the
+        second. So where the structure could still grow, whether it does is the
+        model's call, taken the same way every other one is — by asking what it
+        wants to say next and stopping unless that is a legal continuation.
+
         Args:
             prompt_ids: Token ids of the context to continue.
             constraint: Structure the answer must have.
@@ -93,10 +100,13 @@ class ConstrainedDecoder(BaseModel):
         emitted = bytearray()
 
         for step in range(self.max_new_tokens):
-            if constraint.is_complete(state):
+            if constraint.is_complete(state) and not self._extendable(constraint, state):
                 return bytes(emitted)
 
             logits = np.asarray(self.llm.get_logits_from_input_ids(context), dtype=np.float64)
+            if constraint.is_complete(state) and not self._wants_more(logits, constraint, state):
+                return bytes(emitted)
+
             token_id = self._select_token(logits, constraint, state, step)
             if token_id is None:
                 raise DecoderError("no vocabulary token can continue the required structure")
@@ -113,6 +123,37 @@ class ConstrainedDecoder(BaseModel):
         if not constraint.is_complete(state):
             raise DecoderError(f"structure still unfinished after {self.max_new_tokens} tokens")
         return bytes(emitted)
+
+    def _extendable(self, constraint: Constraint, state: Any) -> bool:
+        """Tell whether a complete structure could still legally grow.
+
+        Args:
+            constraint: Structure being enforced.
+            state: Current constraint state.
+
+        Returns:
+            ``True`` if any byte at all may still be appended.
+        """
+        return any(constraint.advance(state, byte) is not None for byte in range(_BYTE_VALUES))
+
+    def _wants_more(self, logits: NDArray[np.float64], constraint: Constraint, state: Any) -> bool:
+        """Tell whether the model would rather keep going than stop here.
+
+        The test is the token it ranks first out of the whole vocabulary, before
+        any masking. A model with more to say puts a legal continuation there; a
+        model that considers the answer finished puts an end-of-turn marker
+        there, and those emit no text, so they can never continue anything.
+
+        Args:
+            logits: Raw next-token scores.
+            constraint: Structure being enforced.
+            state: Current constraint state.
+
+        Returns:
+            ``True`` if the model's favourite token extends the structure.
+        """
+        piece = self.tokenizer.token_bytes(int(np.argmax(logits)))
+        return bool(piece) and consume(constraint, state, piece) is not None
 
     def _select_token(
         self,
