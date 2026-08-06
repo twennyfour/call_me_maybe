@@ -14,7 +14,7 @@ import pytest
 from src.decoder import ConstrainedDecoder, DecoderError
 from src.grammar import ChoiceConstraint, TemplateConstraint
 from src.models import JsonType, ParameterDefinition
-from src.tokenizer import BpeTokenizer
+from src.tokenizer import BpeTokenizer, byte_to_unicode
 
 #: What each declared type may parse back to straight out of the decoder. A
 #: ``number`` is allowed to arrive as ``16`` here: the grammar permits an integer
@@ -155,6 +155,75 @@ def test_generated_name_is_always_one_that_was_declared(tokenizer: BpeTokenizer)
     for seed in range(6):
         decoder = ConstrainedDecoder(llm=RandomLogits(tokenizer.vocab_size, seed), tokenizer=tokenizer)
         assert decoder.generate([1], ChoiceConstraint(choices=names)).decode("utf-8") in names
+
+
+class Speller:
+    """A model spelling one fixed answer out, then asking to stop.
+
+    Once the answer is written it scores the token emitting nothing above all
+    others, which is what a real model does with its end-of-turn marker.
+    """
+
+    def __init__(self, tokenizer: BpeTokenizer, answer: str, stop: int) -> None:
+        """Work out which token to demand at each step.
+
+        Args:
+            tokenizer: Source of the vocabulary.
+            answer: Text the model insists on spelling, one byte per step.
+            stop: Id of a token that emits no text.
+        """
+        self._size = tokenizer.vocab_size
+        table = byte_to_unicode()
+        self._wanted = [tokenizer.vocab[table[byte]] for byte in answer.encode("utf-8")]
+        self._stop = stop
+        self.calls = 0
+
+    def get_logits_from_input_ids(self, input_ids: List[int]) -> List[float]:
+        """Score the next character of the answer above everything else.
+
+        Args:
+            input_ids: Context, ignored.
+
+        Returns:
+            One score per token.
+        """
+        scores: Any = np.full(self._size, 0.0)
+        scores[self._wanted[self.calls] if self.calls < len(self._wanted) else self._stop] = 99.0
+        self.calls += 1
+        return [float(value) for value in scores]
+
+
+@pytest.mark.parametrize("wanted", ["fn_get", "fn_get_square_root"])
+def test_a_name_holding_another_does_not_hide_it(tokenizer: BpeTokenizer, wanted: str) -> None:
+    """Whether to stop at a shorter name must be the model's call, not the trie's.
+
+    Args:
+        tokenizer: Vocabulary fixture.
+        wanted: The name the model is rigged to spell.
+    """
+    stop = tokenizer.special_id("<|end|>")
+    assert stop is not None
+
+    decoder = ConstrainedDecoder(llm=Speller(tokenizer, wanted, stop), tokenizer=tokenizer)
+    constraint = ChoiceConstraint(choices=["fn_get", "fn_get_square_root"])
+    assert decoder.generate([1], constraint).decode("utf-8") == wanted
+
+
+def test_a_finished_template_needs_no_further_word_from_the_model(tokenizer: BpeTokenizer) -> None:
+    """A closed parameter object is done, whatever the model would say next.
+
+    Args:
+        tokenizer: Vocabulary fixture.
+    """
+    stop = tokenizer.special_id("<|end|>")
+    assert stop is not None
+
+    llm = Speller(tokenizer, "{}", stop)
+    decoder = ConstrainedDecoder(llm=llm, tokenizer=tokenizer)
+    emitted = decoder.generate([1], TemplateConstraint.for_parameters({}))
+
+    assert emitted == b"{}"
+    assert llm.calls == 2, "one step per emitted byte, and none spent asking whether to stop"
 
 
 def test_shortlist_is_a_shortcut_and_not_an_approximation(tokenizer: BpeTokenizer) -> None:
