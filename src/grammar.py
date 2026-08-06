@@ -392,11 +392,17 @@ class TemplateConstraint(BaseModel):
 def _spaceable_offsets(literal: bytes) -> FrozenSet[int]:
     """List the offsets of *literal* where whitespace may be inserted.
 
+    The offset past the last byte is deliberately left out. It is only ever
+    reached on the closing literal, where the skeleton is already finished, and
+    admitting trailing whitespace there would make a complete template look like
+    it could still grow — which is the one thing the decoder reads to know that
+    a template needs no further word from the model.
+
     Args:
         literal: A fixed segment of a skeleton, such as ``,"rate":``.
 
     Returns:
-        Every offset that does not fall inside a quoted key name.
+        Every offset inside the literal that does not fall in a quoted key name.
     """
     offsets = set()
     inside = False
@@ -405,8 +411,6 @@ def _spaceable_offsets(literal: bytes) -> FrozenSet[int]:
             offsets.add(offset)
         if char == _QUOTE:
             inside = not inside
-    if not inside:
-        offsets.add(len(literal))
     return frozenset(offsets)
 
 
