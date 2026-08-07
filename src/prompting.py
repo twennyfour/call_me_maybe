@@ -33,11 +33,16 @@ _SELECTION_TASK = (
 #: 'hello'", a helpful model answers ``olleh``; the answer wanted is ``hello``.
 #: The line about patterns is the counterweight: a regex has to be written, not
 #: copied, and without it the model copies the word "numbers" out of the request.
+#: The line about quotes is a second counterweight: asked to copy ``Say "hello"``
+#: the model rewrites the quotes as ``'``, since spelling a double quote inside a
+#: JSON string costs it an escape it would rather not pay.
 _ARGUMENTS_TASK = (
     "You extract the arguments of a function call from a user request.\n"
     "The function has already been chosen; your only job is to fill in its parameters.\n"
     "Copy each value out of the request exactly as it appears there. Never apply the\n"
     "function, never compute a result, never answer the request itself.\n"
+    "Punctuation inside a value is part of the value: a quote character in the request\n"
+    "stays that same character in the answer, a double quote written as \\\".\n"
     "A parameter that asks for a pattern or an expression is written, not copied:\n"
     "supply the one that matches what the request describes.\n"
     "Answer with a JSON object holding every parameter, and nothing else."
