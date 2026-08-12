@@ -8,15 +8,24 @@ import json
 from pathlib import Path
 
 from src.cli import DEFAULT_INPUT, DEFAULT_OUTPUT, main, parse_args
+from src.pipeline import DEFAULT_MODEL
 
 
 def test_the_defaults_are_the_mandated_paths() -> None:
-    """Run with no flag at all and the subject's paths are used."""
+    """Run with no flag at all and the subject's paths and model are used."""
     config = parse_args([])
 
     assert config.input_path == DEFAULT_INPUT
     assert config.output_path == DEFAULT_OUTPUT
+    assert config.model_name == DEFAULT_MODEL
     assert not config.verbose
+
+
+def test_another_model_can_be_asked_for() -> None:
+    """The program is not tied to the model the subject names."""
+    assert parse_args(["--model", "HuggingFaceTB/SmolLM2-135M-Instruct"]).model_name == (
+        "HuggingFaceTB/SmolLM2-135M-Instruct"
+    )
 
 
 def test_every_flag_is_understood(tmp_path: Path) -> None:
