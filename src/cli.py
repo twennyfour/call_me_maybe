@@ -16,7 +16,7 @@ from typing import Optional, Sequence
 from pydantic import BaseModel, ConfigDict, Field
 
 from .io_utils import InputError, OutputError, load_function_definitions, load_prompts, write_results
-from .pipeline import PipelineError, build_pipeline
+from .pipeline import DEFAULT_MODEL, PipelineError, build_pipeline
 
 DEFAULT_FUNCTIONS_DEFINITION = Path("data/input/functions_definition.json")
 DEFAULT_INPUT = Path("data/input/function_calling_tests.json")
@@ -30,14 +30,16 @@ class RunConfig(BaseModel):
         functions_definition: The file describing the callable functions.
         input_path: The file holding the prompts.
         output_path: The file to write the calls to.
+        model_name: The model to drive.
         verbose: Whether to report each answer on stderr.
     """
 
-    model_config = ConfigDict(extra="forbid", frozen=True)
+    model_config = ConfigDict(extra="forbid", frozen=True, protected_namespaces=())
 
     functions_definition: Path = Field(default=DEFAULT_FUNCTIONS_DEFINITION)
     input_path: Path = Field(default=DEFAULT_INPUT)
     output_path: Path = Field(default=DEFAULT_OUTPUT)
+    model_name: str = Field(default=DEFAULT_MODEL, min_length=1)
     verbose: bool = False
 
 
@@ -78,6 +80,14 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> RunConfig:
         help=f"results file (default: {DEFAULT_OUTPUT})",
     )
     parser.add_argument(
+        "--model",
+        dest="model_name",
+        type=str,
+        default=DEFAULT_MODEL,
+        metavar="<name>",
+        help=f"model to drive (default: {DEFAULT_MODEL})",
+    )
+    parser.add_argument(
         "-v",
         "--verbose",
         action="store_true",
@@ -99,7 +109,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         config = parse_args(argv)
         definitions = load_function_definitions(config.functions_definition)
         prompts = load_prompts(config.input_path)
-        pipeline = build_pipeline(definitions, config.verbose)
+        pipeline = build_pipeline(definitions, config.model_name, config.verbose)
         write_results(config.output_path, pipeline.run(prompts))
     except (InputError, OutputError, PipelineError) as error:
         return _fail(str(error))

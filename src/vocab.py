@@ -35,16 +35,27 @@ def byte_to_character() -> Dict[int, str]:
 def load_token_bytes(vocab_path: Path) -> List[bytes]:
     """Read the vocabulary and return the bytes each token id prints.
 
+    Both shapes a model may ship are accepted: a vocab.json, which is the table
+    itself, and a tokenizer.json, which keeps the same table under "model".
     Ids the file does not describe, such as markers added on top of the
     vocabulary, are left empty; the decoder treats those as unusable.
 
     Args:
-        vocab_path: The vocab.json file of the model.
+        vocab_path: The vocab.json or tokenizer.json file of the model.
 
     Returns:
         A table indexed by token id.
+
+    Raises:
+        ValueError: If the file holds no vocabulary at all.
     """
-    vocabulary: Dict[str, int] = json.loads(vocab_path.read_text(encoding="utf-8"))
+    payload = json.loads(vocab_path.read_text(encoding="utf-8"))
+    if isinstance(payload.get("model"), dict):
+        payload = payload["model"].get("vocab")
+    if not isinstance(payload, dict) or not payload:
+        raise ValueError(f"no vocabulary found in {vocab_path}")
+
+    vocabulary: Dict[str, int] = payload
     character_to_byte = {character: byte for byte, character in byte_to_character().items()}
 
     table = [b""] * (max(vocabulary.values(), default=-1) + 1)

@@ -1,14 +1,25 @@
 """Writing the two questions the model is asked.
 
 The rules in grammar.py decide what the model may say; the wording here decides
-what it wants to say, and that is what accuracy depends on. The layout is the
-one Qwen3 was trained on: turns wrapped in ChatML markers, and an empty
-reasoning block so the model answers straight away instead of thinking aloud.
+what it wants to say, and that is what accuracy depends on.
+
+How a conversation is written out differs between models, and using a layout a
+model was never trained on costs accuracy for nothing. So the layout is read off
+the model itself rather than assumed: a marker it really knows comes back from
+its tokenizer as a single token, and one it has never seen does not.
 """
 
-from typing import Sequence
+from typing import Any, Optional, Sequence
+
+from pydantic import BaseModel, ConfigDict
 
 from .models import FunctionDefinition
+
+CHAT_START = "<|im_start|>"
+CHAT_END = "<|im_end|>"
+THINK_OPEN = "<think>"
+THINK_CLOSE = "</think>"
+PRELUDE = f"{THINK_OPEN}\n\n{THINK_CLOSE}\n\n"
 
 _SELECTION_TASK = (
     "You match a user request to exactly one function from the list below.\n"
@@ -36,21 +47,76 @@ _ARGUMENTS_TASK = (
 )
 
 
-def render(system: str, request: str) -> str:
-    """Lay out one conversation, up to where the answer begins.
+class ChatLayout(BaseModel):
+    """How one model expects a conversation to be written out.
+
+    Attributes:
+        turn_start: The marker opening a turn, empty for a model that has none.
+        turn_end: The marker closing a turn.
+        prelude: What the answer opens with, such as the empty reasoning block
+            Qwen3 uses to say it is answering straight away.
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    turn_start: str = CHAT_START
+    turn_end: str = CHAT_END
+    prelude: str = PRELUDE
+
+    @classmethod
+    def for_model(cls, llm: Any) -> "ChatLayout":
+        """Work out the layout from the markers the model actually knows.
+
+        A marker the model never learnt would be read as ordinary text, so it
+        is only used when the model turns it into one token of its own.
+
+        Args:
+            llm: The model to ask.
+
+        Returns:
+            The layout to write its contexts with.
+        """
+        chats = _is_one_token(llm, CHAT_START) and _is_one_token(llm, CHAT_END)
+        thinks = _is_one_token(llm, THINK_OPEN) and _is_one_token(llm, THINK_CLOSE)
+        return cls(
+            turn_start=CHAT_START if chats else "",
+            turn_end=CHAT_END if chats else "",
+            prelude=PRELUDE if thinks else "",
+        )
+
+    def render(self, system: str, request: str) -> str:
+        """Lay out one conversation, up to where the answer begins.
+
+        Args:
+            system: The instructions describing the task.
+            request: The user request to answer.
+
+        Returns:
+            The text the model is asked to continue.
+        """
+        if not self.turn_start:
+            return f"{system}\n\nRequest: {request}\nAnswer: {self.prelude}"
+        return (
+            f"{self.turn_start}system\n{system}{self.turn_end}\n"
+            f"{self.turn_start}user\n{request}{self.turn_end}\n"
+            f"{self.turn_start}assistant\n{self.prelude}"
+        )
+
+
+def _is_one_token(llm: Any, marker: str) -> bool:
+    """Tell whether the model knows a marker as a token of its own.
 
     Args:
-        system: The instructions describing the task.
-        request: The user request to answer.
+        llm: The model to ask.
+        marker: The text to encode.
 
     Returns:
-        The text the model is asked to continue.
+        True if the marker encodes to exactly one token.
     """
-    return (
-        f"<|im_start|>system\n{system}<|im_end|>\n"
-        f"<|im_start|>user\n{request}<|im_end|>\n"
-        f"<|im_start|>assistant\n<think>\n\n</think>\n\n"
-    )
+    try:
+        return len(llm.encode(marker)[0].tolist()) == 1
+    except Exception:  # noqa: BLE001 - a model that cannot encode it does not know it
+        return False
 
 
 def signature(definition: FunctionDefinition) -> str:
@@ -66,26 +132,36 @@ def signature(definition: FunctionDefinition) -> str:
     return f"{definition.name}({parameters})"
 
 
-def selection_prompt(definitions: Sequence[FunctionDefinition], request: str) -> str:
+def selection_prompt(
+    definitions: Sequence[FunctionDefinition],
+    request: str,
+    layout: Optional[ChatLayout] = None,
+) -> str:
     """Build the question asking which function answers the request.
 
     Args:
         definitions: Every function that may be chosen.
         request: The user request.
+        layout: The layout to write with, or None for the default one.
 
     Returns:
         The text the model is asked to continue with a function name.
     """
     catalogue = "\n".join(f"- {signature(definition)}: {definition.description}" for definition in definitions)
-    return render(f"{_SELECTION_TASK}\n\nFunctions:\n{catalogue}", request)
+    return (layout or ChatLayout()).render(f"{_SELECTION_TASK}\n\nFunctions:\n{catalogue}", request)
 
 
-def arguments_prompt(definition: FunctionDefinition, request: str) -> str:
+def arguments_prompt(
+    definition: FunctionDefinition,
+    request: str,
+    layout: Optional[ChatLayout] = None,
+) -> str:
     """Build the question asking for the arguments of the chosen function.
 
     Args:
         definition: The function whose arguments are wanted.
         request: The user request.
+        layout: The layout to write with, or None for the default one.
 
     Returns:
         The text the model is asked to continue with a JSON object.
@@ -97,4 +173,4 @@ def arguments_prompt(definition: FunctionDefinition, request: str) -> str:
         f"Purpose: {definition.description}\n"
         f"Parameters:\n{parameters or '- none'}"
     )
-    return render(system, request)
+    return (layout or ChatLayout()).render(system, request)

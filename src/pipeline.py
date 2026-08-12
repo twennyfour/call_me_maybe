@@ -20,8 +20,10 @@ from .decoder import ConstrainedDecoder
 from .grammar import Choice, parameters_template
 from .io_utils import warn
 from .models import FunctionCall, FunctionDefinition, JsonType
-from .prompting import arguments_prompt, selection_prompt
+from .prompting import ChatLayout, arguments_prompt, selection_prompt
 from .vocab import load_token_bytes
+
+DEFAULT_MODEL = "Qwen/Qwen3-0.6B"
 
 _EMPTY_VALUES: Dict[JsonType, Any] = {
     JsonType.STRING: "",
@@ -41,6 +43,7 @@ class Pipeline(BaseModel):
     Attributes:
         decoder: The constrained generation loop to drive.
         definitions: Every function that may be chosen.
+        layout: How this model expects its conversations to be written.
         verbose: Whether to report each answer on stderr.
     """
 
@@ -48,6 +51,7 @@ class Pipeline(BaseModel):
 
     decoder: ConstrainedDecoder
     definitions: Tuple[FunctionDefinition, ...] = Field(min_length=1)
+    layout: ChatLayout = ChatLayout()
     verbose: bool = False
 
     def run(self, prompts: Sequence[str]) -> List[FunctionCall]:
@@ -95,7 +99,8 @@ class Pipeline(BaseModel):
             The chosen function, which is always one of the declared ones.
         """
         names = tuple(definition.name for definition in self.definitions)
-        chosen = self.decoder.generate(selection_prompt(self.definitions, prompt), Choice(options=names))
+        written = selection_prompt(self.definitions, prompt, self.layout)
+        chosen = self.decoder.generate(written, Choice(options=names))
         return next(definition for definition in self.definitions if definition.name == chosen)
 
     def _extract_arguments(self, definition: FunctionDefinition, prompt: str) -> Dict[str, Any]:
@@ -109,7 +114,7 @@ class Pipeline(BaseModel):
             The arguments, one per declared parameter.
         """
         written = self.decoder.generate(
-            arguments_prompt(definition, prompt),
+            arguments_prompt(definition, prompt, self.layout),
             parameters_template(definition.parameters),
         )
         values: Dict[str, Any] = json.loads(written)
@@ -118,12 +123,14 @@ class Pipeline(BaseModel):
 
 def build_pipeline(
     definitions: Sequence[FunctionDefinition],
+    model_name: str = DEFAULT_MODEL,
     verbose: bool = False,
 ) -> Pipeline:
     """Load the model and assemble everything needed to answer prompts.
 
     Args:
         definitions: Every function that may be chosen.
+        model_name: The model to drive, named the way its host names it.
         verbose: Whether to report each answer on stderr.
 
     Returns:
@@ -132,22 +139,26 @@ def build_pipeline(
     Raises:
         PipelineError: If the model or its vocabulary cannot be loaded.
     """
-    llm = _load_model()
-    try:
-        table = load_token_bytes(Path(llm.get_path_to_vocab_file()))
-    except (OSError, ValueError) as error:
-        raise PipelineError(f"the vocabulary could not be read: {error}") from None
+    llm = _load_model(model_name)
+    table = _load_vocabulary(llm)
+    layout = ChatLayout.for_model(llm)
+    if verbose:
+        markers = "chat markers" if layout.turn_start else "plain text"
+        print(f"{model_name} loaded, {len(table)} tokens, prompted with {markers}", file=sys.stderr)
 
     decoder = ConstrainedDecoder(llm=llm, token_bytes=tuple(table))
-    return Pipeline(decoder=decoder, definitions=tuple(definitions), verbose=verbose)
+    return Pipeline(decoder=decoder, definitions=tuple(definitions), layout=layout, verbose=verbose)
 
 
-def _load_model() -> Any:
+def _load_model(model_name: str) -> Any:
     """Load the language model on the fastest device that works.
 
     The graphics card comes first, then whatever the SDK picks by itself, then
     the processor. The card is asked for by number: plain "cuda" makes the SDK
     spread the weights across devices, which needs a package we do not have.
+
+    Args:
+        model_name: The model to load.
 
     Returns:
         The loaded model.
@@ -160,10 +171,36 @@ def _load_model() -> Any:
     failure = "no device was tried"
     for device in ("cuda:0", None, "cpu"):
         try:
-            return Small_LLM_Model() if device is None else Small_LLM_Model(device=device)
+            if device is None:
+                return Small_LLM_Model(model_name=model_name)
+            return Small_LLM_Model(model_name=model_name, device=device)
         except Exception as error:  # noqa: BLE001 - any failure here is worth another device
             failure = str(error)
-    raise PipelineError(f"the model could not be loaded: {failure}")
+    raise PipelineError(f"{model_name} could not be loaded: {failure}")
+
+
+def _load_vocabulary(llm: Any) -> List[bytes]:
+    """Read the bytes of every token id from whichever file the model ships.
+
+    Most models ship a vocab.json; those that do not keep the same table inside
+    their tokenizer.json instead.
+
+    Args:
+        llm: The loaded model.
+
+    Returns:
+        The byte table, indexed by token id.
+
+    Raises:
+        PipelineError: If neither file can be read.
+    """
+    failure = "no vocabulary file was found"
+    for path_of in (llm.get_path_to_vocab_file, llm.get_path_to_tokenizer_file):
+        try:
+            return load_token_bytes(Path(path_of()))
+        except Exception as error:  # noqa: BLE001 - the other file is worth a try
+            failure = str(error)
+    raise PipelineError(f"the vocabulary could not be read: {failure}")
 
 
 def _as_type(value: Any, parameter_type: JsonType) -> Any:
