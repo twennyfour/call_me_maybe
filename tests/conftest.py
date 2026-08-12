@@ -1,20 +1,21 @@
 """Fixtures shared by the test suite.
 
-Nothing here downloads a model or touches the network. A tokenizer is built from
-a vocabulary made up on the spot, which is enough to exercise the parts that
-matter: byte-level pieces, multi-byte tokens produced by merges, and the fact
-that a single token can carry several characters at once.
+Nothing here downloads a model or touches the network. The vocabulary is made
+up on the spot: every single byte, plus a few longer pieces of the kind a real
+vocabulary holds around JSON, so that tokens carrying several characters at
+once are exercised too. The models are fakes whose scores are noise or are
+rigged, which is what proves the rules alone shape the answer.
 """
 
-from typing import Dict, List, Tuple
+from typing import Any, List, Sequence, Tuple
 
+import numpy as np
 import pytest
 
 from src.models import FunctionDefinition
-from src.tokenizer import BpeTokenizer, byte_to_unicode
 
-#: Multi-character tokens the fake vocabulary knows, chosen to mirror the ones a
-#: real vocabulary holds around JSON: openers, separators, and whole words.
+# Longer pieces the fake vocabulary knows, chosen to mirror what a real one
+# holds around JSON: openers, separators and whole words.
 SAMPLE_PIECES = (
     '{"',
     '":',
@@ -30,6 +31,7 @@ SAMPLE_PIECES = (
     "shrek",
     "fn_",
     "add",
+    "numbers",
     "greet",
     "16",
     "144",
@@ -38,40 +40,105 @@ SAMPLE_PIECES = (
 )
 
 
-def _register(vocab: Dict[str, int], merges: List[Tuple[str, str]], text: str) -> None:
-    """Teach the fake vocabulary a token, along with the merges building it.
+class FakeModel:
+    """A stand-in for the real model, scoring tokens at random.
 
-    Args:
-        vocab: Vocabulary being filled, mapping piece to id.
-        merges: Merge list being filled, in priority order.
-        text: Text the new token should emit.
+    Attributes:
+        calls: How many times scores have been asked for.
     """
-    table = byte_to_unicode()
-    mapped = "".join(table[byte] for byte in text.encode("utf-8"))
-    for size in range(2, len(mapped) + 1):
-        left, right = mapped[: size - 1], mapped[size - 1]
-        if mapped[:size] not in vocab:
-            vocab[mapped[:size]] = len(vocab)
-            merges.append((left, right))
+
+    def __init__(self, size: int, seed: int = 0) -> None:
+        """Set up the fake.
+
+        Args:
+            size: How many tokens to score.
+            seed: Seed making the noise reproducible.
+        """
+        self.size = size
+        self.calls = 0
+        self._rng = np.random.default_rng(seed)
+
+    def encode(self, text: str) -> Any:
+        """Turn text into token ids, one per byte.
+
+        Args:
+            text: The text to encode.
+
+        Returns:
+            The ids, shaped the way the real SDK shapes them.
+        """
+        return np.asarray([list(text.encode("utf-8"))], dtype=np.int64)
+
+    def get_logits_from_input_ids(self, input_ids: Sequence[int]) -> List[float]:
+        """Score every token.
+
+        Args:
+            input_ids: The context, ignored.
+
+        Returns:
+            One score per token.
+        """
+        self.calls += 1
+        return [float(value) for value in self._rng.normal(size=self.size)]
+
+
+class BiasedModel(FakeModel):
+    """A fake that always wants one particular piece, however illegal it is."""
+
+    def __init__(self, size: int, favourite: int, seed: int = 0) -> None:
+        """Set up the fake.
+
+        Args:
+            size: How many tokens to score.
+            favourite: The token id to rank first every time.
+            seed: Seed making the rest of the noise reproducible.
+        """
+        super().__init__(size, seed)
+        self.favourite = favourite
+
+    def get_logits_from_input_ids(self, input_ids: Sequence[int]) -> List[float]:
+        """Score every token, the favourite highest.
+
+        Args:
+            input_ids: The context, ignored.
+
+        Returns:
+            One score per token.
+        """
+        scores = super().get_logits_from_input_ids(input_ids)
+        scores[self.favourite] = 100.0
+        return scores
+
+
+class BrokenModel(FakeModel):
+    """A fake that refuses to answer, to exercise the fallback."""
+
+    def get_logits_from_input_ids(self, input_ids: Sequence[int]) -> List[float]:
+        """Fail instead of scoring.
+
+        Args:
+            input_ids: The context, ignored.
+
+        Raises:
+            RuntimeError: Always.
+        """
+        raise RuntimeError("the model is unavailable")
 
 
 @pytest.fixture(scope="session")
-def tokenizer() -> BpeTokenizer:
-    """Build a byte-level tokenizer over a small made-up vocabulary.
+def token_bytes() -> Tuple[bytes, ...]:
+    """Build the byte table of a small made-up vocabulary.
 
     Returns:
-        A tokenizer able to emit any byte, plus a handful of longer pieces.
+        The bytes of every token id: one per byte value, then the longer pieces.
     """
-    vocab: Dict[str, int] = {char: index for index, char in enumerate(byte_to_unicode().values())}
-    merges: List[Tuple[str, str]] = []
-    for piece in SAMPLE_PIECES:
-        _register(vocab, merges, piece)
-    return BpeTokenizer(vocab=vocab, merges=merges, special_tokens={"<|end|>": len(vocab)})
+    single = [bytes([value]) for value in range(256)]
+    return tuple(single + [piece.encode("utf-8") for piece in SAMPLE_PIECES])
 
 
 @pytest.fixture()
 def definitions() -> List[FunctionDefinition]:
-    """Provide a small set of function declarations covering every scalar type.
+    """Provide function declarations covering every supported type.
 
     Returns:
         Declarations usable wherever the code expects the parsed input file.
@@ -96,8 +163,8 @@ def definitions() -> List[FunctionDefinition]:
         FunctionDefinition.model_validate(
             {
                 "name": "fn_is_even",
-                "description": "Check if an integer is even.",
-                "parameters": {"n": {"type": "integer"}},
+                "description": "Tell whether an integer is even.",
+                "parameters": {"n": {"type": "integer"}, "loud": {"type": "boolean"}},
                 "returns": {"type": "boolean"},
             }
         ),

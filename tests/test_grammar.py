@@ -1,251 +1,171 @@
-"""Tests for the constraint engines.
+"""Tests for the rules saying which byte may come next.
 
-The property that matters most is not that invalid text is refused but that
-valid text is never cut off early: if the grammar killed a path that could still
-have completed, generation would strand itself half way through an answer.
+Each rule is checked on its own, then the whole parameters object is checked as
+one: what it accepts has to be exactly what the subject asks the program to
+write, and what it refuses has to be everything else.
 """
 
-import json
-import random
-import string
-from typing import Any, List, Optional, Union
+from typing import Any, Optional
 
 import pytest
 
-from src.grammar import ChoiceConstraint, JsonValueConstraint, TemplateConstraint, consume
+from src.grammar import Choice, Fixed, Number, Quoted, Spaces, Template, parameters_template, value_part
 from src.models import JsonType, ParameterDefinition
 
+NUMBERS = {"a": ParameterDefinition(type=JsonType.NUMBER), "b": ParameterDefinition(type=JsonType.NUMBER)}
+MIXED = {
+    "name": ParameterDefinition(type=JsonType.STRING),
+    "n": ParameterDefinition(type=JsonType.INTEGER),
+    "loud": ParameterDefinition(type=JsonType.BOOLEAN),
+}
 
-def accepts(constraint: Any, text: Union[str, bytes]) -> bool:
-    """Tell whether *text* is a whole, valid answer for *constraint*.
+
+def feed(constraint: Any, text: str) -> Optional[Any]:
+    """Write text into a rule, one byte at a time.
 
     Args:
-        constraint: Machine to run.
-        text: Candidate answer.
+        constraint: The rule to write into.
+        text: The text to write.
 
     Returns:
-        ``True`` if every byte was legal and emission may stop at the end.
+        The progress after the last byte, or None if some byte was refused.
     """
-    payload = text.encode("utf-8") if isinstance(text, str) else text
-    state = consume(constraint, constraint.start(), payload)
+    state = constraint.start()
+    for byte in text.encode("utf-8"):
+        state = constraint.advance(state, byte)
+        if state is None:
+            return None
+    return state
+
+
+def accepts(constraint: Any, text: str) -> bool:
+    """Tell whether a rule accepts the text and considers it finished.
+
+    Args:
+        constraint: The rule to test.
+        text: The text to write into it.
+
+    Returns:
+        True if every byte was accepted and the answer is complete.
+    """
+    state = feed(constraint, text)
     return state is not None and constraint.is_complete(state)
 
 
-def random_value(rng: random.Random, depth: int = 0) -> Any:
-    """Build a random JSON value, nested a few levels deep.
-
-    Args:
-        rng: Source of randomness.
-        depth: Current nesting depth.
-
-    Returns:
-        A value that :func:`json.dumps` can serialise.
-    """
-    roll = rng.random()
-    if depth > 2 or roll < 0.35:
-        alphabet = string.printable[:95] + "é漢🚀"
-        return rng.choice(
-            [
-                rng.randint(-999, 999),
-                round(rng.uniform(-100, 100), 3),
-                "".join(rng.choice(alphabet) for _ in range(rng.randint(0, 12))),
-                True,
-                False,
-                None,
-            ]
-        )
-    if roll < 0.68:
-        return [random_value(rng, depth + 1) for _ in range(rng.randint(0, 4))]
-    return {f"k{index}": random_value(rng, depth + 1) for index in range(rng.randint(0, 4))}
+def test_fixed_text_must_be_written_exactly() -> None:
+    """A literal accepts itself and nothing else."""
+    fixed = Fixed(text='{"a":')
+    assert accepts(fixed, '{"a":')
+    assert not accepts(fixed, '{"b":')
+    assert feed(fixed, '{"a":x') is None
+    assert not accepts(fixed, '{"a')
 
 
-def test_accepts_every_canonical_json_value() -> None:
-    """Anything json.dumps produces must be accepted when no type is imposed."""
-    rng = random.Random(7)
-    constraint = JsonValueConstraint()
-    for _ in range(500):
-        text = json.dumps(random_value(rng), separators=(",", ":"), ensure_ascii=False)
-        assert accepts(constraint, text), text
+def test_blanks_are_allowed_but_never_required() -> None:
+    """Space is optional, and cannot run away with the whole answer."""
+    spaces = Spaces(limit=2)
+    assert spaces.is_complete(spaces.start())
+    assert accepts(spaces, " ")
+    assert accepts(spaces, "  ")
+    assert feed(spaces, "   ") is None
+    assert feed(spaces, "x") is None
 
 
-def test_never_kills_a_live_prefix() -> None:
-    """Every prefix of a valid value must stay reachable, or generation strands."""
-    rng = random.Random(11)
-    constraint = JsonValueConstraint()
-    for _ in range(200):
-        raw = json.dumps(random_value(rng), separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-        for cut in range(1, len(raw)):
-            assert consume(constraint, constraint.start(), raw[:cut]) is not None, raw[:cut]
+def test_a_choice_must_be_spelled_to_the_end() -> None:
+    """Only whole options count, and only options that exist."""
+    choice = Choice(options=("fn_greet", "fn_add_numbers"))
+    assert accepts(choice, "fn_greet")
+    assert accepts(choice, "fn_add_numbers")
+    assert not accepts(choice, "fn_")
+    assert feed(choice, "fn_reverse") is None
 
 
-@pytest.mark.parametrize(
-    "text",
-    ["", "{", "[1,", '"unterminated', "01", "1.", ".5", "-", "+1", "1e5", "NaN", "tru",
-     '{"a"}', '{"a":}', "[,]", "[1]]", "{}{}", "1 2", '{"a":1,}', "'a'", "--1", "1..2",
-     '"\\x"', '"\\u12"', '"\\ud800"'],
-)
-def test_refuses_malformed_json(text: str) -> None:
-    """Text that json.loads would reject must not be accepted either.
-
-    Args:
-        text: The malformed candidate.
-    """
-    assert not accepts(JsonValueConstraint(), text)
-
-
-@pytest.mark.parametrize(
-    "payload",
-    [b'"\xbe"', b'"\xc3"', b'"\xc0\xaf"', b'"\xed\xa0\x80"', b'"\xf5\x80\x80\x80"', b'"\xe0\x80\x80"'],
-)
-def test_refuses_strings_that_are_not_utf8(payload: bytes) -> None:
-    """A token may carry any byte, so the grammar is what keeps strings decodable.
-
-    Args:
-        payload: A quoted string holding malformed UTF-8.
-    """
-    assert not accepts(JsonValueConstraint(), payload)
+def test_a_string_runs_from_quote_to_quote() -> None:
+    """A JSON string opens with a quote, closes with one, and escapes what it must."""
+    quoted = Quoted()
+    assert accepts(quoted, '"hello"')
+    assert accepts(quoted, '""')
+    assert accepts(quoted, '"say \\"hi\\""')
+    assert accepts(quoted, '"\\\\d+"')
+    assert accepts(quoted, '"été"')
+    assert not accepts(quoted, '"unfinished')
+    assert feed(quoted, "hello") is None
+    assert feed(quoted, '"a\nb"') is None
+    assert feed(quoted, '"\\q"') is None
 
 
-def test_accepts_multibyte_characters() -> None:
-    """Two, three and four byte characters must survive the UTF-8 check."""
-    assert accepts(JsonValueConstraint(), '"é漢🚀"')
+def test_a_number_is_a_number_and_an_integer_has_no_point() -> None:
+    """The declared type decides which literals may even be written."""
+    number = Number(allow_fraction=True)
+    integer = Number(allow_fraction=False)
+
+    assert accepts(number, "2.0")
+    assert accepts(number, "16")
+    assert accepts(number, "-0.5")
+    assert accepts(number, "0")
+    assert not accepts(number, "1.")
+    assert not accepts(number, "-")
+    assert feed(number, "01") is None
+    assert feed(number, "1e5") is None
+
+    assert accepts(integer, "144")
+    assert accepts(integer, "-7")
+    assert feed(integer, "1.5") is None
+
+
+def test_each_declared_type_gets_its_own_rule() -> None:
+    """The type in the definitions file picks the rule for that value."""
+    number = value_part(JsonType.NUMBER)
+    integer = value_part(JsonType.INTEGER)
+
+    assert isinstance(value_part(JsonType.STRING), Quoted)
+    assert isinstance(number, Number) and number.allow_fraction
+    assert isinstance(integer, Number) and not integer.allow_fraction
+    assert accepts(value_part(JsonType.BOOLEAN), "true")
+    assert feed(value_part(JsonType.BOOLEAN), "True") is None
 
 
 @pytest.mark.parametrize(
-    "declared,text,expected",
-    [
-        (JsonType.NUMBER, "16", True),
-        (JsonType.NUMBER, "16.0", True),
-        (JsonType.NUMBER, "-0.5", True),
-        (JsonType.NUMBER, '"16"', False),
-        (JsonType.NUMBER, "true", False),
-        (JsonType.INTEGER, "4", True),
-        (JsonType.INTEGER, "-7", True),
-        (JsonType.INTEGER, "4.0", False),
-        (JsonType.STRING, '"hi"', True),
-        (JsonType.STRING, '""', True),
-        (JsonType.STRING, "hi", False),
-        (JsonType.STRING, "5", False),
-        (JsonType.BOOLEAN, "true", True),
-        (JsonType.BOOLEAN, "false", True),
-        (JsonType.BOOLEAN, "True", False),
-        (JsonType.BOOLEAN, "1", False),
-        (JsonType.ARRAY, "[]", True),
-        (JsonType.ARRAY, '["a",{"b":null}]', True),
-        (JsonType.ARRAY, "{}", False),
-        (JsonType.OBJECT, '{"a":[1,{"b":2}]}', True),
-        (JsonType.OBJECT, "[]", False),
-    ],
+    "written",
+    ['{"a": 2.0, "b": 3.0}', '{"a":2.0,"b":3.0}', '{ "a" : -1, "b": 0.5 }', '{\n  "a": 1,\n  "b": 2\n}'],
 )
-def test_enforces_the_declared_type(declared: JsonType, text: str, expected: bool) -> None:
-    """The declared type must decide what a value is allowed to look like.
-
-    Args:
-        declared: Type imposed on the value.
-        text: Candidate value.
-        expected: Whether it should be accepted.
-    """
-    assert accepts(JsonValueConstraint(json_type=declared), text) is expected
-
-
-def test_integer_refuses_to_grow_a_decimal_point() -> None:
-    """An integer parameter must never be handed a float."""
-    constraint = JsonValueConstraint(json_type=JsonType.INTEGER)
-    after_digit = consume(constraint, constraint.start(), b"4")
-    assert constraint.is_complete(after_digit)
-    assert constraint.advance(after_digit, ord(".")) is None
-
-
-def test_string_length_bound_never_splits_a_character() -> None:
-    """The bound applies between characters, so multi-byte ones stay whole."""
-    assert accepts(JsonValueConstraint(json_type=JsonType.STRING, max_string_bytes=4), '"abcd"')
-    assert not accepts(JsonValueConstraint(json_type=JsonType.STRING, max_string_bytes=4), '"abcde"')
-    assert accepts(JsonValueConstraint(json_type=JsonType.STRING, max_string_bytes=2), '"é"')
-
-
-def parameters(**types: str) -> Any:
-    """Build a parameter declaration mapping.
-
-    Args:
-        **types: Parameter name to declared JSON type.
-
-    Returns:
-        A mapping usable by :meth:`TemplateConstraint.for_parameters`.
-    """
-    return {name: ParameterDefinition.model_validate({"type": declared}) for name, declared in types.items()}
+def test_the_object_may_be_written_the_way_the_model_prefers(written: str) -> None:
+    """Blank space is optional wherever JSON allows it."""
+    assert accepts(parameters_template(NUMBERS), written)
 
 
 @pytest.mark.parametrize(
-    "text,expected",
-    [
-        ('{"a":2.0,"b":3}', True),
-        ('{"a": 2.0, "b": 3}', True),
-        ('{\n  "a": 2.0,\n  "b": 3\n}', True),
-        ('{"a" : 2 , "b" : 3 }', True),
-        ('{"a":2.0}', False),
-        ('{"b":2.0,"a":3.0}', False),
-        ('{"a":2.0,"b":3.0,"c":1.0}', False),
-        ('{"a b":2.0,"b":3.0}', False),
-        ('{"a":' + " " * 20 + "2.0,\"b\":3.0}", False),
-        ('{"a":"x","b":3.0}', False),
-    ],
+    "written",
+    ['{"b": 2.0, "a": 3.0}', '{"a": 2.0}', '{"a": "2.0", "b": 3.0}', '{"a": 2.0, "b": 3.0, "c": 1.0}', '{"a": 2.0'],
 )
-def test_template_pins_keys_order_and_types(text: str, expected: bool) -> None:
-    """The skeleton fixes the keys and their order; only the values are free.
-
-    Args:
-        text: Candidate parameters object.
-        expected: Whether it should be accepted.
-    """
-    constraint = TemplateConstraint.for_parameters(parameters(a="number", b="number"))
-    assert accepts(constraint, text) is expected
+def test_anything_but_the_declared_object_is_refused(written: str) -> None:
+    """Wrong order, missing key, wrong type and half an object all fail."""
+    assert not accepts(parameters_template(NUMBERS), written)
 
 
-def test_template_handles_a_function_without_parameters() -> None:
-    """A function taking nothing must still produce a valid empty object."""
-    constraint = TemplateConstraint.for_parameters({})
-    assert accepts(constraint, "{}")
-    assert accepts(constraint, "{ }")
-    assert not accepts(constraint, '{"a":1}')
+def test_every_type_can_be_written_in_one_object() -> None:
+    """Strings, integers and booleans live together in the same skeleton."""
+    assert accepts(parameters_template(MIXED), '{"name": "shrek", "n": 16, "loud": false}')
+    assert feed(parameters_template(MIXED), '{"name": "shrek", "n": 16.5') is None
 
 
-def test_template_rejects_a_mismatched_shape() -> None:
-    """A skeleton needs exactly one more literal than it has holes."""
+def test_a_function_without_parameters_gets_an_empty_object() -> None:
+    """No parameter means the model can only write the empty object."""
+    template = parameters_template({})
+    assert accepts(template, "{}")
+    assert accepts(template, "{ }")
+    assert feed(template, '{"a"') is None
+
+
+def test_a_template_is_only_complete_at_its_very_end() -> None:
+    """Stopping halfway is never a finished answer."""
+    template = parameters_template(NUMBERS)
+    halfway = feed(template, '{"a": 2.0')
+    assert halfway is not None
+    assert not template.is_complete(halfway)
+
+
+def test_a_template_needs_at_least_one_part() -> None:
+    """An empty template would accept nothing and is refused outright."""
     with pytest.raises(ValueError):
-        TemplateConstraint(literals=[b"{"], types=[JsonType.STRING])
-
-
-@pytest.mark.parametrize("name", ["fn_add_numbers", "fn_greet", "fn_is_even"])
-def test_choice_accepts_each_declared_name(name: str) -> None:
-    """Every declared name must be reachable through the trie.
-
-    Args:
-        name: The declared function name.
-    """
-    constraint = ChoiceConstraint(choices=["fn_add_numbers", "fn_greet", "fn_is_even"])
-    assert accepts(constraint, name)
-
-
-@pytest.mark.parametrize("text", ["fn_nope", "fn_greetX", "fn_", "", "FN_GREET"])
-def test_choice_refuses_anything_else(text: str) -> None:
-    """A name the definitions never declared must be unreachable.
-
-    Args:
-        text: The rejected candidate.
-    """
-    assert not accepts(ChoiceConstraint(choices=["fn_add_numbers", "fn_greet", "fn_is_even"]), text)
-
-
-def test_choice_keeps_a_shared_prefix_alive() -> None:
-    """A prefix shared by several names is legal but not yet an answer."""
-    constraint = ChoiceConstraint(choices=["fn_add_numbers", "fn_greet"])
-    state: Optional[Any] = consume(constraint, constraint.start(), b"fn_")
-    assert state is not None
-    assert not constraint.is_complete(state)
-
-
-def test_names_holding_one_another_are_both_reachable() -> None:
-    """One name being a prefix of another must not hide either of them."""
-    constraint = ChoiceConstraint(choices=["fn_get", "fn_get_square_root"])
-    both: List[str] = ["fn_get", "fn_get_square_root"]
-    assert all(accepts(constraint, name) for name in both)
+        Template(parts=())
