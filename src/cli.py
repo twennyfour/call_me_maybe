@@ -1,8 +1,11 @@
-"""Command-line interface: argument parsing and validated runtime configuration.
+"""The command line: parse the arguments, run everything, report failures.
 
-The spec mandates the following invocation::
+The mandated invocation is:
 
     uv run python -m src [--functions_definition <file>] [--input <file>] [--output <file>]
+
+main catches everything, because a traceback on the terminal counts as a
+program that does not work.
 """
 
 import argparse
@@ -10,7 +13,7 @@ import sys
 from pathlib import Path
 from typing import Optional, Sequence
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field
 
 from .io_utils import InputError, OutputError, load_function_definitions, load_prompts, write_results
 from .pipeline import PipelineError, build_pipeline
@@ -18,42 +21,38 @@ from .pipeline import PipelineError, build_pipeline
 DEFAULT_FUNCTIONS_DEFINITION = Path("data/input/functions_definition.json")
 DEFAULT_INPUT = Path("data/input/function_calling_tests.json")
 DEFAULT_OUTPUT = Path("data/output/function_calling_results.json")
-DEFAULT_MODEL = "Qwen/Qwen3-0.6B"
 
 
 class RunConfig(BaseModel):
-    """Validated runtime configuration for a single program run.
+    """Everything one run needs to know.
 
     Attributes:
-        functions_definition: Path to the JSON file describing callable functions.
-        input_path: Path to the JSON file holding the natural-language prompts.
-        output_path: Path of the JSON array of function calls to write.
-        model_name: Hugging Face identifier of the model to drive.
-        device: Device to pin the model to, or ``None`` to pick the best that works.
-        verbose: Whether to report per-prompt progress on stderr.
-        trace: Whether to report every generation step on stderr.
+        functions_definition: The file describing the callable functions.
+        input_path: The file holding the prompts.
+        output_path: The file to write the calls to.
+        verbose: Whether to report each answer on stderr.
     """
 
-    model_config = ConfigDict(extra="forbid", frozen=True, protected_namespaces=())
+    model_config = ConfigDict(extra="forbid", frozen=True)
 
     functions_definition: Path = Field(default=DEFAULT_FUNCTIONS_DEFINITION)
     input_path: Path = Field(default=DEFAULT_INPUT)
     output_path: Path = Field(default=DEFAULT_OUTPUT)
-    model_name: str = Field(default=DEFAULT_MODEL, min_length=1)
-    device: Optional[str] = Field(default=None)
-    verbose: bool = Field(default=False)
-    trace: bool = Field(default=False)
+    verbose: bool = False
 
 
-def build_parser() -> argparse.ArgumentParser:
-    """Build the argument parser for the program.
+def parse_args(argv: Optional[Sequence[str]] = None) -> RunConfig:
+    """Read the command line.
+
+    Args:
+        argv: The arguments to parse, or None for the real command line.
 
     Returns:
-        The configured :class:`argparse.ArgumentParser`.
+        The configuration for this run.
     """
     parser = argparse.ArgumentParser(
         prog="python -m src",
-        description="Translate natural-language prompts into structured JSON function calls.",
+        description="Turn natural-language prompts into JSON function calls.",
     )
     parser.add_argument(
         "--functions_definition",
@@ -79,75 +78,34 @@ def build_parser() -> argparse.ArgumentParser:
         help=f"results file (default: {DEFAULT_OUTPUT})",
     )
     parser.add_argument(
-        "--model",
-        dest="model_name",
-        type=str,
-        default=DEFAULT_MODEL,
-        metavar="<name>",
-        help=f"model identifier to use (default: {DEFAULT_MODEL})",
-    )
-    parser.add_argument(
-        "--device",
-        type=str,
-        default=None,
-        metavar="<device>",
-        help="device to run the model on, e.g. cpu or cuda:0 (default: the fastest that works)",
-    )
-    parser.add_argument(
         "-v",
         "--verbose",
         action="store_true",
-        help="report per-prompt progress on stderr",
+        help="report each answer on stderr",
     )
-    parser.add_argument(
-        "--trace",
-        action="store_true",
-        help="show every generation step: what the model wanted, what the constraint allowed",
-    )
-    return parser
-
-
-def parse_args(argv: Optional[Sequence[str]] = None) -> RunConfig:
-    """Parse command-line arguments into a validated configuration.
-
-    Args:
-        argv: Argument vector to parse; ``None`` means ``sys.argv[1:]``.
-
-    Returns:
-        The validated :class:`RunConfig`.
-    """
-    namespace = build_parser().parse_args(argv)
-    return RunConfig.model_validate(vars(namespace))
+    return RunConfig.model_validate(vars(parser.parse_args(argv)))
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
-    """Read the input files, answer every prompt, and write the results.
-
-    Every foreseeable failure is reported as one line on stderr; the catch-all
-    is there so that an unforeseen one is reported the same way rather than as a
-    traceback, since a crash counts as a non-functional program.
+    """Read the inputs, answer every prompt, write the results.
 
     Args:
-        argv: Argument vector to parse; ``None`` means ``sys.argv[1:]``.
+        argv: The arguments to parse, or None for the real command line.
 
     Returns:
-        Process exit status: ``0`` on success, non-zero on failure.
+        Zero on success, one on failure.
     """
     try:
         config = parse_args(argv)
         definitions = load_function_definitions(config.functions_definition)
         prompts = load_prompts(config.input_path)
-        pipeline = build_pipeline(
-            definitions, config.model_name, config.device, config.verbose, config.trace
-        )
+        pipeline = build_pipeline(definitions, config.verbose)
         write_results(config.output_path, pipeline.run(prompts))
     except (InputError, OutputError, PipelineError) as error:
         return _fail(str(error))
-    except ValidationError as error:
-        return _fail(f"invalid configuration: {error.errors()[0]['msg']}")
     except KeyboardInterrupt:
         return _fail("interrupted")
-    except Exception as error:  # noqa: BLE001
+    except Exception as error:  # noqa: BLE001 - a traceback is never an acceptable output
         return _fail(f"unexpected failure: {type(error).__name__}: {error}")
 
     print(f"wrote {config.output_path}")
@@ -158,10 +116,10 @@ def _fail(message: str) -> int:
     """Report a fatal problem on stderr.
 
     Args:
-        message: Explanation to show the user.
+        message: What went wrong.
 
     Returns:
-        The exit status to return from :func:`main`.
+        The exit status to end the program with.
     """
     print(f"error: {message}", file=sys.stderr)
     return 1

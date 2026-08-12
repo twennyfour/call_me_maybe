@@ -1,79 +1,73 @@
-"""Pydantic models describing the input and output file formats.
+"""Pydantic models for what is read from disk and what is written back.
 
-Input models are permissive: unknown keys are ignored and unknown parameter
-types degrade to ``string``, so an unexpected definitions file cannot abort the
-run. The output model is strict: it must contain exactly the three keys the
-subject mandates.
+Input models are forgiving, because the files are given to us and a single odd
+entry must not stop the run. The output model is strict, because its shape is
+what the program is graded on.
 """
 
 from enum import Enum
-from typing import Any, Dict, Optional
+from typing import Any, Dict
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
 class JsonType(str, Enum):
-    """JSON schema types a function parameter may declare."""
+    """The parameter types this program knows how to generate."""
 
-    INTEGER = "integer"
-    NUMBER = "number"
     STRING = "string"
+    NUMBER = "number"
+    INTEGER = "integer"
     BOOLEAN = "boolean"
-    ARRAY = "array"
-    OBJECT = "object"
 
 
 class ParameterDefinition(BaseModel):
-    """Declared type of a single function parameter.
+    """One parameter of a function, as declared in the definitions file.
 
     Attributes:
-        type: JSON type of the parameter. Unrecognised types fall back to
-            :attr:`JsonType.STRING`.
+        type: The JSON type the argument must have.
     """
 
     model_config = ConfigDict(extra="ignore", frozen=True)
 
-    type: JsonType = Field(default=JsonType.STRING)
+    type: JsonType = JsonType.STRING
 
     @field_validator("type", mode="before")
     @classmethod
-    def _coerce_unknown_type(cls, value: Any) -> Any:
-        """Map an unknown or non-string type name onto ``string``.
+    def _known_type(cls, value: Any) -> Any:
+        """Fall back to a string for any type this program cannot generate.
 
         Args:
-            value: Raw ``type`` value read from the definitions file.
+            value: The type as written in the definitions file.
 
         Returns:
-            A value accepted by :class:`JsonType`.
+            The value itself when it is supported, "string" otherwise.
         """
-        if isinstance(value, str) and value.lower() in {member.value for member in JsonType}:
-            return value.lower()
-        return JsonType.STRING
+        if isinstance(value, str) and value in tuple(item.value for item in JsonType):
+            return value
+        return JsonType.STRING.value
 
 
 class FunctionDefinition(BaseModel):
-    """A single callable function the model may choose.
+    """One function the model may choose to call.
 
     Attributes:
-        name: Function name, reproduced verbatim in the output.
-        description: Human-readable summary shown to the model.
-        parameters: Mapping of parameter name to its declared type.
-        returns: Declared return type, unused for generation but part of the file.
+        name: The function name, which is what the model has to produce.
+        description: What the function does, shown to the model.
+        parameters: The parameters, in declaration order.
     """
 
     model_config = ConfigDict(extra="ignore", frozen=True)
 
     name: str = Field(min_length=1)
-    description: str = Field(default="")
+    description: str = ""
     parameters: Dict[str, ParameterDefinition] = Field(default_factory=dict)
-    returns: Optional[ParameterDefinition] = Field(default=None)
 
 
 class PromptEntry(BaseModel):
-    """One natural-language request read from the tests file.
+    """One entry of the prompts file.
 
     Attributes:
-        prompt: The request, reproduced verbatim in the output.
+        prompt: The natural-language request to answer.
     """
 
     model_config = ConfigDict(extra="ignore", frozen=True)
@@ -82,16 +76,16 @@ class PromptEntry(BaseModel):
 
 
 class FunctionCall(BaseModel):
-    """One entry of the results file.
+    """One answer, written to the results file.
 
     Attributes:
-        prompt: The original request, verbatim.
-        name: Name of the chosen function.
-        parameters: Argument values, typed per the function definition.
+        prompt: The request this call answers.
+        name: The chosen function.
+        parameters: The arguments to call it with.
     """
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", frozen=True)
 
     prompt: str
     name: str
-    parameters: Dict[str, Any] = Field(default_factory=dict)
+    parameters: Dict[str, Any]

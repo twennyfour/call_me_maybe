@@ -1,8 +1,7 @@
-"""Reading the input files and writing the results file, without ever crashing.
+"""Reading the two input files and writing the results file.
 
-Every failure that the caller cannot recover from is reported as an
-:class:`InputError` carrying a message meant to be shown to the user; malformed
-individual entries are skipped with a warning instead of aborting the run.
+A problem with a whole file is fatal and raises. A problem with one entry is
+not: it is reported on stderr and the entry is skipped.
 """
 
 import json
@@ -16,7 +15,7 @@ from .models import FunctionCall, FunctionDefinition, PromptEntry
 
 
 class InputError(Exception):
-    """Raised when an input file is missing, unreadable or not usable JSON."""
+    """Raised when an input file cannot be read or is not a JSON array."""
 
 
 class OutputError(Exception):
@@ -24,89 +23,68 @@ class OutputError(Exception):
 
 
 def warn(message: str) -> None:
-    """Print a warning on stderr.
+    """Report a non-fatal problem on stderr.
 
     Args:
-        message: Text to report.
+        message: The text to show.
     """
     print(f"warning: {message}", file=sys.stderr)
 
 
-def _load_json_array(path: Path, kind: str) -> List[Any]:
-    """Read *path* and return its top-level JSON array.
+def load_json_array(path: Path, kind: str) -> List[Any]:
+    """Read a file that must hold a JSON array.
 
     Args:
-        path: File to read.
-        kind: Human-readable description of the file, used in error messages.
+        path: The file to read.
+        kind: How to name the file in error messages.
 
     Returns:
-        The decoded list.
+        The entries of the array.
 
     Raises:
-        InputError: If the file is missing, unreadable, not valid JSON, or does
-            not hold a JSON array at the top level.
+        InputError: If the file cannot be read, is not JSON, or is not an array.
     """
     try:
-        with path.open(encoding="utf-8") as stream:
-            payload = json.load(stream)
-    except FileNotFoundError:
-        raise InputError(f"{kind} file not found: {path}") from None
-    except IsADirectoryError:
-        raise InputError(f"{kind} path is a directory, not a file: {path}") from None
-    except PermissionError:
-        raise InputError(f"{kind} file is not readable: {path}") from None
-    except UnicodeDecodeError as error:
-        raise InputError(f"{kind} file is not valid UTF-8 text: {path} ({error})") from None
-    except json.JSONDecodeError as error:
-        raise InputError(f"{kind} file is not valid JSON: {path} (line {error.lineno}: {error.msg})") from None
+        payload = json.loads(path.read_text(encoding="utf-8"))
     except OSError as error:
         raise InputError(f"{kind} file could not be read: {path} ({error})") from None
+    except (json.JSONDecodeError, UnicodeDecodeError) as error:
+        raise InputError(f"{kind} file is not valid JSON: {path} ({error})") from None
 
     if not isinstance(payload, list):
-        raise InputError(f"{kind} file must contain a JSON array, found {type(payload).__name__}: {path}")
+        raise InputError(f"{kind} file must hold a JSON array: {path}")
     return payload
 
 
 def load_function_definitions(path: Path) -> List[FunctionDefinition]:
-    """Load the callable function definitions.
-
-    Entries that do not validate are skipped with a warning; duplicate names
-    keep their first occurrence.
+    """Load the functions the model may choose from.
 
     Args:
-        path: Path to ``functions_definition.json``.
+        path: The functions definition file.
 
     Returns:
-        The usable function definitions, in file order.
+        The usable definitions, in file order.
 
     Raises:
-        InputError: If the file cannot be read or holds no usable definition.
+        InputError: If the file holds no usable definition.
     """
     definitions: List[FunctionDefinition] = []
-    seen: set[str] = set()
-
-    for index, entry in enumerate(_load_json_array(path, "functions definition")):
+    for index, entry in enumerate(load_json_array(path, "functions definition")):
         try:
-            definition = FunctionDefinition.model_validate(entry)
+            definitions.append(FunctionDefinition.model_validate(entry))
         except ValidationError as error:
-            warn(f"skipping unusable function definition at index {index} in {path}: {_summarise(error)}")
-            continue
-        if definition.name in seen:
-            warn(f"skipping duplicate function definition '{definition.name}' at index {index} in {path}")
-            continue
-        seen.add(definition.name)
-        definitions.append(definition)
+            warn(f"skipping function definition {index} in {path}: {_first_problem(error)}")
 
     if not definitions:
-        raise InputError(f"no usable function definition found in {path}")
+        raise InputError(f"no usable function definition in {path}")
     return definitions
 
 
 def load_prompts(path: Path) -> List[str]:
-    """Load the natural-language prompts to process.
+    """Load the requests to answer.
 
     Args:
-        path: Path to ``function_calling_tests.json``.
+        path: The prompts file.
 
     Returns:
         The prompts, in file order.
@@ -115,47 +93,41 @@ def load_prompts(path: Path) -> List[str]:
         InputError: If the file cannot be read.
     """
     prompts: List[str] = []
-
-    for index, entry in enumerate(_load_json_array(path, "prompts")):
+    for index, entry in enumerate(load_json_array(path, "prompts")):
         try:
             prompts.append(PromptEntry.model_validate(entry).prompt)
         except ValidationError as error:
-            warn(f"skipping unusable prompt at index {index} in {path}: {_summarise(error)}")
-
-    if not prompts:
-        warn(f"no usable prompt found in {path}, the results file will be empty")
+            warn(f"skipping prompt {index} in {path}: {_first_problem(error)}")
     return prompts
 
 
 def write_results(path: Path, results: Sequence[FunctionCall]) -> None:
-    """Write the results as a single JSON array, creating parent directories.
+    """Write every answer as one JSON array, creating the directory if needed.
 
     Args:
-        path: Destination file, typically ``data/output/function_calling_results.json``.
-        results: Function calls to serialise, one per prompt.
+        path: The results file to write.
+        results: One call per prompt.
 
     Raises:
-        OutputError: If the destination cannot be created or written.
+        OutputError: If the file cannot be written.
     """
-    payload = [result.model_dump() for result in results]
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        with path.open("w", encoding="utf-8") as stream:
-            json.dump(payload, stream, indent=2, ensure_ascii=False)
-            stream.write("\n")
+        payload = json.dumps([result.model_dump() for result in results], indent=2, ensure_ascii=False)
+        path.write_text(payload + "\n", encoding="utf-8")
     except OSError as error:
         raise OutputError(f"results file could not be written: {path} ({error})") from None
 
 
-def _summarise(error: ValidationError) -> str:
-    """Condense a pydantic validation error into a single line.
+def _first_problem(error: ValidationError) -> str:
+    """Condense a validation error into one line.
 
     Args:
         error: The error raised while validating one entry.
 
     Returns:
-        A short ``field: message`` description of the first problem found.
+        A short "field: message" description of the first problem.
     """
     first = error.errors()[0]
-    location = ".".join(str(part) for part in first["loc"]) or "<entry>"
-    return f"{location}: {first['msg']}"
+    field = ".".join(str(part) for part in first["loc"]) or "entry"
+    return f"{field}: {first['msg']}"
