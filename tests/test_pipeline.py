@@ -8,7 +8,7 @@ holds even when the model is broken.
 
 from typing import Any, List, Tuple
 
-from conftest import BrokenModel, FakeModel
+from conftest import BiasedModel, BrokenModel, FakeModel
 
 from src.decoder import ConstrainedDecoder
 from src.models import FunctionDefinition, JsonType
@@ -77,6 +77,31 @@ def test_a_broken_model_still_produces_an_answer(
     assert [call.prompt for call in calls] == PROMPTS
     assert all(call.name == definitions[0].name for call in calls)
     assert all(call.parameters == {"a": 0.0, "b": 0.0} for call in calls)
+
+
+def test_a_name_that_begins_another_can_still_be_chosen(token_bytes: Tuple[bytes, ...]) -> None:
+    """A short name is reachable even when a longer one starts with it.
+
+    Both names begin with fn_add, so nothing else can be written before it. The
+    model is rigged to want the token ending its turn, which writes no text and
+    is only allowed once a whole name stands, so the short name comes out.
+    """
+    declared = [
+        {
+            "name": "fn_add",
+            "description": "Add two numbers together and return their sum.",
+            "parameters": {"a": {"type": "number"}, "b": {"type": "number"}},
+        },
+        {
+            "name": "fn_add_numbers_and_double",
+            "description": "Add two numbers then double the result.",
+            "parameters": {"a": {"type": "number"}, "b": {"type": "number"}},
+        },
+    ]
+    definitions = [FunctionDefinition.model_validate(entry) for entry in declared]
+    llm = BiasedModel(len(token_bytes) + 1, favourite=len(token_bytes))
+
+    assert build(token_bytes, definitions, llm).answer(PROMPTS[0]).name == "fn_add"
 
 
 def test_values_are_given_the_type_their_parameter_declares() -> None:
