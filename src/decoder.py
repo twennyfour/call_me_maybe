@@ -8,6 +8,10 @@ and the model still decides what is said.
 Walking a sorted list is what keeps this cheap: the first candidate is almost
 always legal, so the search stops immediately.
 
+What is generated is kept as token ids and read back with the decode of
+vocab.py, which is built from the vocabulary file. The SDK offers a decode of
+its own; it is never called.
+
 Where the answer ends is also the model's call. A rule that is satisfied may
 still allow more, as a list of names does when one name begins another. There
 the decoder offers the model a way out: the marker it ends a turn with, such as
@@ -25,6 +29,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from .grammar import Constraint
 from .trace import Candidate, Tracer, readable
+from .vocab import decode
 
 _BYTE_VALUES = 256
 
@@ -70,7 +75,7 @@ class ConstrainedDecoder(BaseModel):
         """
         context = [int(token_id) for token_id in self.llm.encode(prompt)[0].tolist()]
         state = constraint.start()
-        written = bytearray()
+        written: List[int] = []
         if self.tracer is not None:
             self.tracer.begin(label)
 
@@ -89,9 +94,9 @@ class ConstrainedDecoder(BaseModel):
                 self._trace_end(written, "no legal token was left")
                 raise DecoderError("no token of the vocabulary can continue the answer")
 
-            token_id, piece, state = chosen
+            token_id, _, state = chosen
             context.append(token_id)
-            written.extend(piece)
+            written.append(token_id)
 
         if not constraint.is_complete(state):
             self._trace_end(written, f"the budget of {self.max_new_tokens} tokens ran out")
@@ -151,23 +156,23 @@ class ConstrainedDecoder(BaseModel):
                 return False
         return chosen is None
 
-    def _finish(self, written: bytearray, reason: str) -> str:
-        """Turn the bytes written into the answer, reporting why it ends here.
+    def _finish(self, written: List[int], reason: str) -> str:
+        """Read the generated ids back as text, reporting why the answer ends.
 
         Args:
-            written: The bytes generated so far.
+            written: The ids generated so far.
             reason: Why the loop stopped.
 
         Returns:
             The generated text.
         """
         self._trace_end(written, reason)
-        return written.decode("utf-8", errors="replace")
+        return decode(self.token_bytes, written)
 
     def _trace_step(
         self,
         index: int,
-        written: bytearray,
+        written: List[int],
         scores: NDArray[np.float64],
         order: NDArray[np.intp],
         constraint: Constraint,
@@ -184,7 +189,7 @@ class ConstrainedDecoder(BaseModel):
 
         Args:
             index: Which step this is, counted from zero.
-            written: The bytes generated so far.
+            written: The ids generated so far.
             scores: The score of every token id.
             order: The token ids, best-scoring first.
             constraint: The rule being enforced.
@@ -213,7 +218,7 @@ class ConstrainedDecoder(BaseModel):
                     chosen=token_id == taken,
                 )
             )
-        tracer.step(index, written.decode("utf-8", errors="replace"), candidates)
+        tracer.step(index, decode(self.token_bytes, written), candidates)
 
     def _acted_on(
         self,
@@ -252,15 +257,15 @@ class ConstrainedDecoder(BaseModel):
         piece = self._bytes_of(token_id)
         return bool(piece) and _consume(constraint, state, piece) is not None
 
-    def _trace_end(self, written: bytearray, reason: str) -> None:
+    def _trace_end(self, written: List[int], reason: str) -> None:
         """Report the finished answer, if this run is being traced.
 
         Args:
-            written: The bytes generated so far.
+            written: The ids generated so far.
             reason: Why the loop stopped.
         """
         if self.tracer is not None:
-            self.tracer.end(written.decode("utf-8", errors="replace"), reason)
+            self.tracer.end(decode(self.token_bytes, written), reason)
 
     def _bytes_of(self, token_id: int) -> bytes:
         """Return the bytes a token id writes.
