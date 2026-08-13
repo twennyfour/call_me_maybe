@@ -1,4 +1,4 @@
-"""Tests for reading the bytes behind every token id.
+"""Tests for reading the bytes behind every token id, and the text behind ids.
 
 The mapping the vocabulary file uses has to be undone exactly: one wrong byte
 and the rules would judge text the model is not really writing.
@@ -6,10 +6,11 @@ and the rules would judge text the model is not really writing.
 
 import json
 from pathlib import Path
+from typing import Tuple
 
 import pytest
 
-from src.vocab import byte_to_character, load_token_bytes
+from src.vocab import byte_to_character, decode, load_token_bytes
 
 
 def test_every_byte_gets_its_own_character() -> None:
@@ -61,3 +62,34 @@ def test_ids_the_file_skips_are_left_empty(tmp_path: Path) -> None:
 
     table = load_token_bytes(path)
     assert table == [b"a", b"", b"", b"b"]
+
+
+def test_ids_are_read_back_as_the_text_they_write() -> None:
+    """Reading ids back is what turns a generation into an answer."""
+    table = [b"{", b'"a"', b": ", b"2.0", b"}"]
+
+    assert decode(table, [0, 1, 2, 3, 4]) == '{"a": 2.0}'
+
+
+def test_nothing_at_all_reads_back_as_nothing() -> None:
+    """A generation that wrote no token wrote no text either."""
+    assert decode([b"a"], []) == ""
+
+
+def test_an_id_the_table_does_not_hold_writes_nothing() -> None:
+    """An ending marker has no bytes, and neither has an id out of range."""
+    table = [b"hello", b""]
+
+    assert decode(table, [0, 1, 7, -1]) == "hello"
+
+
+def test_a_character_split_across_tokens_is_put_back_together(token_bytes: Tuple[bytes, ...]) -> None:
+    """A token may carry half a character, so the bytes are read as text only once."""
+    halves = "é".encode("utf-8")
+
+    assert decode(token_bytes, [halves[0], halves[1]]) == "é"
+
+
+def test_bytes_that_spell_nothing_do_not_raise(token_bytes: Tuple[bytes, ...]) -> None:
+    """Half a character left over is shown, not thrown, since ids come from a model."""
+    assert decode(token_bytes, ["é".encode("utf-8")[0]]) == "�"
