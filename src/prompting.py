@@ -9,7 +9,7 @@ the model itself rather than assumed: a marker it really knows comes back from
 its tokenizer as a single token, and one it has never seen does not.
 """
 
-from typing import Any, Optional, Sequence
+from typing import Any, List, Optional, Sequence, Tuple
 
 from pydantic import BaseModel, ConfigDict
 
@@ -17,6 +17,7 @@ from .models import FunctionDefinition
 
 CHAT_START = "<|im_start|>"
 CHAT_END = "<|im_end|>"
+END_OF_TEXT = "<|endoftext|>"
 THINK_OPEN = "<think>"
 THINK_CLOSE = "</think>"
 PRELUDE = f"{THINK_OPEN}\n\n{THINK_CLOSE}\n\n"
@@ -103,6 +104,27 @@ class ChatLayout(BaseModel):
         )
 
 
+def stop_token_ids(llm: Any) -> Tuple[int, ...]:
+    """Find the ids the model ends a turn with.
+
+    These write no text of their own, so the decoder never picks them up from
+    the vocabulary; it has to be told which they are. A model that knows neither
+    marker returns nothing, and then only the rule decides where an answer ends.
+
+    Args:
+        llm: The model to ask.
+
+    Returns:
+        The ids of the markers this model knows, without repeats.
+    """
+    found: List[int] = []
+    for marker in (CHAT_END, END_OF_TEXT):
+        token_id = _single_token(llm, marker)
+        if token_id is not None and token_id not in found:
+            found.append(token_id)
+    return tuple(found)
+
+
 def _is_one_token(llm: Any, marker: str) -> bool:
     """Tell whether the model knows a marker as a token of its own.
 
@@ -113,10 +135,27 @@ def _is_one_token(llm: Any, marker: str) -> bool:
     Returns:
         True if the marker encodes to exactly one token.
     """
+    return _single_token(llm, marker) is not None
+
+
+def _single_token(llm: Any, marker: str) -> Optional[int]:
+    """Return the one id a marker encodes to, if it encodes to just one.
+
+    A marker the model never learnt is read as ordinary text and comes back as
+    several tokens, which is how an unknown marker is told from a known one.
+
+    Args:
+        llm: The model to ask.
+        marker: The text to encode.
+
+    Returns:
+        The token id, or None if the model does not know the marker.
+    """
     try:
-        return len(llm.encode(marker)[0].tolist()) == 1
+        encoded = llm.encode(marker)[0].tolist()
     except Exception:
-        return False
+        return None
+    return int(encoded[0]) if len(encoded) == 1 else None
 
 
 def signature(definition: FunctionDefinition) -> str:

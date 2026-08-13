@@ -20,7 +20,7 @@ from .decoder import ConstrainedDecoder
 from .grammar import Choice, parameters_template
 from .io_utils import warn
 from .models import FunctionCall, FunctionDefinition, JsonType
-from .prompting import ChatLayout, arguments_prompt, selection_prompt
+from .prompting import ChatLayout, arguments_prompt, selection_prompt, stop_token_ids
 from .vocab import load_token_bytes
 
 DEFAULT_MODEL = "Qwen/Qwen3-0.6B"
@@ -146,11 +146,8 @@ def build_pipeline(
     llm = _load_model(model_name)
     table = _load_vocabulary(llm)
     layout = ChatLayout.for_model(llm)
-    if verbose:
-        markers = "chat markers" if layout.turn_start else "plain text"
-        print(f"{model_name} loaded, {len(table)} tokens, prompted with {markers}", file=sys.stderr)
-
-    decoder = ConstrainedDecoder(llm=llm, token_bytes=tuple(table))
+    stop_ids = stop_token_ids(llm)
+    decoder = ConstrainedDecoder(llm=llm, token_bytes=tuple(table), stop_ids=stop_ids)
     return Pipeline(decoder=decoder, definitions=tuple(definitions), layout=layout, verbose=verbose)
 
 

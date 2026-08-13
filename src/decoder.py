@@ -10,8 +10,10 @@ always legal, so the search stops immediately.
 
 Where the answer ends is also the model's call. A rule that is satisfied may
 still allow more, as a list of names does when one name begins another. There
-the decoder offers the model a way out: the tokens writing no text at all, which
-a model uses to end its turn. When one of those outscores every legal
+the decoder offers the model a way out: the marker it ends a turn with, such as
+Qwen's <|im_end|>. That marker writes no text, so it can never be found in the
+vocabulary the way an ordinary token is; its id is handed to the decoder. Once
+the rule is satisfied and the model scores that id above every legal
 continuation, the answer is finished.
 """
 
@@ -36,6 +38,8 @@ class ConstrainedDecoder(BaseModel):
     Attributes:
         llm: The model, used for its scores and its tokenizer.
         token_bytes: The bytes every token id stands for, indexed by id.
+        stop_ids: The ids this model ends a turn with, which it may pick once
+            the rule is satisfied. Empty leaves the rule alone in deciding.
         max_new_tokens: How many tokens a single answer may take.
     """
 
@@ -43,6 +47,7 @@ class ConstrainedDecoder(BaseModel):
 
     llm: Any
     token_bytes: Tuple[bytes, ...]
+    stop_ids: Tuple[int, ...] = ()
     max_new_tokens: int = Field(default=128, gt=0)
 
     def generate(self, prompt: str, constraint: Constraint) -> str:
@@ -117,8 +122,8 @@ class ConstrainedDecoder(BaseModel):
         """Tell whether the model prefers ending its turn to writing more.
 
         Only asked once the rule is satisfied, so stopping is always allowed
-        here. Since the ids come best-scoring first, a token writing no text
-        that turns up before the chosen one is a token the model wanted more.
+        here. Since the ids come best-scoring first, an ending marker met before
+        the chosen token is one the model wanted more.
 
         Args:
             order: The token ids, best-scoring first.
@@ -127,8 +132,10 @@ class ConstrainedDecoder(BaseModel):
         Returns:
             True if the answer should end where it stands.
         """
+        if not self.stop_ids:
+            return False
         for token_id in order:
-            if not self._bytes_of(int(token_id)):
+            if int(token_id) in self.stop_ids:
                 return True
             if chosen is not None and int(token_id) == chosen[0]:
                 return False
