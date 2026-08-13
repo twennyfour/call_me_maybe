@@ -19,6 +19,7 @@ def test_the_defaults_are_the_mandated_paths() -> None:
     assert config.output_path == DEFAULT_OUTPUT
     assert config.model_name == DEFAULT_MODEL
     assert not config.verbose
+    assert not config.trace
 
 
 def test_another_model_can_be_asked_for() -> None:
@@ -39,6 +40,7 @@ def test_every_flag_is_understood(tmp_path: Path) -> None:
             "--output",
             str(tmp_path / "results.json"),
             "--verbose",
+            "--trace",
         ]
     )
 
@@ -46,6 +48,7 @@ def test_every_flag_is_understood(tmp_path: Path) -> None:
     assert config.input_path == tmp_path / "prompts.json"
     assert config.output_path == tmp_path / "results.json"
     assert config.verbose
+    assert config.trace
 
 
 def test_a_missing_input_file_fails_without_a_traceback(tmp_path: Path, capsys: object) -> None:
