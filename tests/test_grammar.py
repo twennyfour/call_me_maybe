@@ -9,7 +9,7 @@ from typing import Any, Optional
 
 import pytest
 
-from src.grammar import Choice, Fixed, Number, Quoted, Spaces, Template, parameters_template, value_part
+from src.grammar import Choice, Fixed, Number, Quoted, Spaces, Template, parameters_template, utf8, value_part
 from src.models import JsonType, ParameterDefinition
 
 NUMBERS = {"a": ParameterDefinition(type=JsonType.NUMBER), "b": ParameterDefinition(type=JsonType.NUMBER)}
@@ -169,3 +169,11 @@ def test_a_template_needs_at_least_one_part() -> None:
     """An empty template would accept nothing and is refused outright."""
     with pytest.raises(ValueError):
         Template(parts=())
+
+
+def test_the_same_text_is_only_converted_once() -> None:
+    """The bytes of a text are remembered, since the rules ask for them per byte."""
+    first = utf8("fn_add_numbers")
+
+    assert first == b"fn_add_numbers"
+    assert utf8("fn_add_numbers") is first
