@@ -8,9 +8,16 @@ methods, so the decoder is written once against any of them.
 Every machine keeps its progress in a plain immutable value. That is what lets
 the decoder try a candidate token and throw the result away when it does not
 fit, without ever having to undo anything.
+
+The rules judge bytes, while what they are built from is text, so the two
+machines comparing against text turn it into bytes over and over: once per byte
+of every candidate token the decoder tries. There are only ever a handful of
+such texts in a run — the braces, the parameter names, the function names — so
+they are converted once and remembered.
 """
 
 import json
+from functools import lru_cache
 from typing import Any, List, Mapping, Optional, Protocol, Tuple, Union
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -26,6 +33,19 @@ _DIGITS = frozenset(b"0123456789")
 _ESCAPABLE = frozenset(b'"\\/bfnrt')
 _BLANKS = frozenset(b" \t\n\r")
 _FIRST_PRINTABLE = 0x20
+
+
+@lru_cache(maxsize=None)
+def utf8(text: str) -> bytes:
+    """Return the bytes of a piece of text, remembered between calls.
+
+    Args:
+        text: The text to convert.
+
+    Returns:
+        Its UTF-8 bytes.
+    """
+    return text.encode("utf-8")
 
 
 class Constraint(Protocol):
@@ -72,7 +92,7 @@ class Fixed(BaseModel):
         Returns:
             The new count, or None if the byte does not match.
         """
-        expected = self.text.encode("utf-8")
+        expected = utf8(self.text)
         if state < len(expected) and expected[state] == byte:
             return state + 1
         return None
@@ -86,7 +106,7 @@ class Fixed(BaseModel):
         Returns:
             True once every byte has been written.
         """
-        return state == len(self.text.encode("utf-8"))
+        return state == len(utf8(self.text))
 
 
 class Choice(BaseModel):
@@ -122,7 +142,7 @@ class Choice(BaseModel):
             The bytes written after it, or None if no option matches.
         """
         written = state + bytes([byte])
-        if any(option.encode("utf-8").startswith(written) for option in self.options):
+        if any(utf8(option).startswith(written) for option in self.options):
             return written
         return None
 
@@ -135,7 +155,7 @@ class Choice(BaseModel):
         Returns:
             True if they spell one of the options.
         """
-        return any(state == option.encode("utf-8") for option in self.options)
+        return any(state == utf8(option) for option in self.options)
 
 
 class Quoted(BaseModel):
