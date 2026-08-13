@@ -115,7 +115,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return _fail(str(error))
     except KeyboardInterrupt:
         return _fail("interrupted")
-    except Exception as error:  # noqa: BLE001 - a traceback is never an acceptable output
+    except Exception as error:
         return _fail(f"unexpected failure: {type(error).__name__}: {error}")
 
     print(f"wrote {config.output_path}")

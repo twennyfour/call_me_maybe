@@ -115,7 +115,7 @@ def _is_one_token(llm: Any, marker: str) -> bool:
     """
     try:
         return len(llm.encode(marker)[0].tolist()) == 1
-    except Exception:  # noqa: BLE001 - a model that cannot encode it does not know it
+    except Exception:
         return False
 
 

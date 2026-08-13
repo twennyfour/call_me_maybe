@@ -7,6 +7,12 @@ and the model still decides what is said.
 
 Walking a sorted list is what keeps this cheap: the first candidate is almost
 always legal, so the search stops immediately.
+
+Where the answer ends is also the model's call. A rule that is satisfied may
+still allow more, as a list of names does when one name begins another. There
+the decoder offers the model a way out: the tokens writing no text at all, which
+a model uses to end its turn. When one of those outscores every legal
+continuation, the answer is finished.
 """
 
 from typing import Any, Optional, Tuple
@@ -62,7 +68,10 @@ class ConstrainedDecoder(BaseModel):
                 return written.decode("utf-8", errors="replace")
 
             scores = np.asarray(self.llm.get_logits_from_input_ids(context), dtype=np.float64)
-            chosen = self._best_legal_token(scores, constraint, state)
+            order = np.argsort(-scores)
+            chosen = self._best_legal_token(order, constraint, state)
+            if constraint.is_complete(state) and self._would_rather_stop(order, chosen):
+                return written.decode("utf-8", errors="replace")
             if chosen is None:
                 raise DecoderError("no token of the vocabulary can continue the answer")
 
@@ -76,14 +85,14 @@ class ConstrainedDecoder(BaseModel):
 
     def _best_legal_token(
         self,
-        scores: NDArray[np.float64],
+        order: NDArray[np.intp],
         constraint: Constraint,
         state: Any,
     ) -> Optional[Tuple[int, bytes, Any]]:
         """Find the best-scoring token the rule still accepts.
 
         Args:
-            scores: One score per token id.
+            order: The token ids, best-scoring first.
             constraint: The rule being enforced.
             state: How far the answer has got.
 
@@ -91,7 +100,7 @@ class ConstrainedDecoder(BaseModel):
             The token id, the bytes it writes and the progress after it, or
             None if the whole vocabulary is illegal here.
         """
-        for token_id in np.argsort(-scores):
+        for token_id in order:
             piece = self._bytes_of(int(token_id))
             if not piece:
                 continue
@@ -99,6 +108,31 @@ class ConstrainedDecoder(BaseModel):
             if advanced is not None:
                 return int(token_id), piece, advanced
         return None
+
+    def _would_rather_stop(
+        self,
+        order: NDArray[np.intp],
+        chosen: Optional[Tuple[int, bytes, Any]],
+    ) -> bool:
+        """Tell whether the model prefers ending its turn to writing more.
+
+        Only asked once the rule is satisfied, so stopping is always allowed
+        here. Since the ids come best-scoring first, a token writing no text
+        that turns up before the chosen one is a token the model wanted more.
+
+        Args:
+            order: The token ids, best-scoring first.
+            chosen: The best legal continuation, or None if there is none.
+
+        Returns:
+            True if the answer should end where it stands.
+        """
+        for token_id in order:
+            if not self._bytes_of(int(token_id)):
+                return True
+            if chosen is not None and int(token_id) == chosen[0]:
+                return False
+        return chosen is None
 
     def _bytes_of(self, token_id: int) -> bytes:
         """Return the bytes a token id writes.

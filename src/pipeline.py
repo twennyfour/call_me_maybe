@@ -84,13 +84,17 @@ class Pipeline(BaseModel):
         try:
             definition = self._choose_function(prompt)
             parameters = self._extract_arguments(definition, prompt)
-        except Exception as error:  # noqa: BLE001 - one bad prompt must not end the run
+        except Exception as error:
             warn(f"falling back to empty arguments for {prompt!r}: {error}")
             parameters = {name: _EMPTY_VALUES[p.type] for name, p in definition.parameters.items()}
         return FunctionCall(prompt=prompt, name=definition.name, parameters=parameters)
 
     def _choose_function(self, prompt: str) -> FunctionDefinition:
         """Ask the model which function answers the prompt.
+
+        A name that is the start of a longer one is answerable too: the rule is
+        satisfied as soon as it is written, and the decoder then lets the model
+        end its turn rather than forcing it to spell the longer name out.
 
         Args:
             prompt: The request to answer.
@@ -174,7 +178,7 @@ def _load_model(model_name: str) -> Any:
             if device is None:
                 return Small_LLM_Model(model_name=model_name)
             return Small_LLM_Model(model_name=model_name, device=device)
-        except Exception as error:  # noqa: BLE001 - any failure here is worth another device
+        except Exception as error:
             failure = str(error)
     raise PipelineError(f"{model_name} could not be loaded: {failure}")
 
@@ -198,7 +202,7 @@ def _load_vocabulary(llm: Any) -> List[bytes]:
     for path_of in (llm.get_path_to_vocab_file, llm.get_path_to_tokenizer_file):
         try:
             return load_token_bytes(Path(path_of()))
-        except Exception as error:  # noqa: BLE001 - the other file is worth a try
+        except Exception as error:
             failure = str(error)
     raise PipelineError(f"the vocabulary could not be read: {failure}")
 
