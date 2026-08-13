@@ -17,13 +17,14 @@ the rule is satisfied and the model scores that id above every legal
 continuation, the answer is finished.
 """
 
-from typing import Any, Optional, Tuple
+from typing import Any, List, Optional, Tuple
 
 import numpy as np
 from numpy.typing import NDArray
 from pydantic import BaseModel, ConfigDict, Field
 
 from .grammar import Constraint
+from .trace import Candidate, Tracer, readable
 
 _BYTE_VALUES = 256
 
@@ -41,6 +42,7 @@ class ConstrainedDecoder(BaseModel):
         stop_ids: The ids this model ends a turn with, which it may pick once
             the rule is satisfied. Empty leaves the rule alone in deciding.
         max_new_tokens: How many tokens a single answer may take.
+        tracer: Where to report every step, or None to say nothing.
     """
 
     model_config = ConfigDict(arbitrary_types_allowed=True, frozen=True)
@@ -49,13 +51,15 @@ class ConstrainedDecoder(BaseModel):
     token_bytes: Tuple[bytes, ...]
     stop_ids: Tuple[int, ...] = ()
     max_new_tokens: int = Field(default=128, gt=0)
+    tracer: Optional[Tracer] = None
 
-    def generate(self, prompt: str, constraint: Constraint) -> str:
+    def generate(self, prompt: str, constraint: Constraint, label: str = "") -> str:
         """Continue the prompt with text the rule accepts.
 
         Args:
             prompt: The text the model is asked to continue.
             constraint: The rule the answer must follow.
+            label: What this generation is for, shown when tracing.
 
         Returns:
             The generated text, which the rule guarantees is well formed.
@@ -67,17 +71,22 @@ class ConstrainedDecoder(BaseModel):
         context = [int(token_id) for token_id in self.llm.encode(prompt)[0].tolist()]
         state = constraint.start()
         written = bytearray()
+        if self.tracer is not None:
+            self.tracer.begin(label)
 
-        for _ in range(self.max_new_tokens):
+        for index in range(self.max_new_tokens):
             if constraint.is_complete(state) and not _can_grow(constraint, state):
-                return written.decode("utf-8", errors="replace")
+                return self._finish(written, "the rule allows nothing more")
 
             scores = np.asarray(self.llm.get_logits_from_input_ids(context), dtype=np.float64)
             order = np.argsort(-scores)
             chosen = self._best_legal_token(order, constraint, state)
-            if constraint.is_complete(state) and self._would_rather_stop(order, chosen):
-                return written.decode("utf-8", errors="replace")
+            stopping = constraint.is_complete(state) and self._would_rather_stop(order, chosen)
+            self._trace_step(index, written, scores, order, constraint, state, chosen, stopping)
+            if stopping:
+                return self._finish(written, "the model ended its turn")
             if chosen is None:
+                self._trace_end(written, "no legal token was left")
                 raise DecoderError("no token of the vocabulary can continue the answer")
 
             token_id, piece, state = chosen
@@ -85,8 +94,9 @@ class ConstrainedDecoder(BaseModel):
             written.extend(piece)
 
         if not constraint.is_complete(state):
+            self._trace_end(written, f"the budget of {self.max_new_tokens} tokens ran out")
             raise DecoderError(f"the answer was unfinished after {self.max_new_tokens} tokens")
-        return written.decode("utf-8", errors="replace")
+        return self._finish(written, f"the budget of {self.max_new_tokens} tokens ran out")
 
     def _best_legal_token(
         self,
@@ -140,6 +150,117 @@ class ConstrainedDecoder(BaseModel):
             if chosen is not None and int(token_id) == chosen[0]:
                 return False
         return chosen is None
+
+    def _finish(self, written: bytearray, reason: str) -> str:
+        """Turn the bytes written into the answer, reporting why it ends here.
+
+        Args:
+            written: The bytes generated so far.
+            reason: Why the loop stopped.
+
+        Returns:
+            The generated text.
+        """
+        self._trace_end(written, reason)
+        return written.decode("utf-8", errors="replace")
+
+    def _trace_step(
+        self,
+        index: int,
+        written: bytearray,
+        scores: NDArray[np.float64],
+        order: NDArray[np.intp],
+        constraint: Constraint,
+        state: Any,
+        chosen: Optional[Tuple[int, bytes, Any]],
+        stopping: bool,
+    ) -> None:
+        """Report what the model wanted at this step and what the rule allowed.
+
+        Only the best-scoring few are described, since the rest are never
+        reached: the decoder takes the first legal token of the list. The token
+        actually acted on is always described too, however deep it sat, because
+        how far the rule had to dig is the whole point of watching.
+
+        Args:
+            index: Which step this is, counted from zero.
+            written: The bytes generated so far.
+            scores: The score of every token id.
+            order: The token ids, best-scoring first.
+            constraint: The rule being enforced.
+            state: How far the answer has got.
+            chosen: The best legal continuation, or None if there is none.
+            stopping: Whether the answer ends here instead.
+        """
+        tracer = self.tracer
+        if tracer is None:
+            return
+
+        taken = self._acted_on(order, chosen, stopping)
+        shown = [int(token_id) for token_id in order[: tracer.top_k]]
+        if taken is not None and taken not in shown:
+            shown.append(taken)
+
+        candidates: List[Candidate] = []
+        for token_id in shown:
+            stop = token_id in self.stop_ids
+            candidates.append(
+                Candidate(
+                    token_id=token_id,
+                    text=readable(self._bytes_of(token_id), stop),
+                    score=float(scores[token_id]),
+                    legal=self._is_legal(token_id, stop, constraint, state),
+                    chosen=token_id == taken,
+                )
+            )
+        tracer.step(index, written.decode("utf-8", errors="replace"), candidates)
+
+    def _acted_on(
+        self,
+        order: NDArray[np.intp],
+        chosen: Optional[Tuple[int, bytes, Any]],
+        stopping: bool,
+    ) -> Optional[int]:
+        """Name the token the step ends on, be it written or an ending marker.
+
+        Args:
+            order: The token ids, best-scoring first.
+            chosen: The best legal continuation, or None if there is none.
+            stopping: Whether the answer ends here instead of growing.
+
+        Returns:
+            The id acted on, or None if the step ends the answer badly.
+        """
+        if not stopping:
+            return chosen[0] if chosen is not None else None
+        return next((int(token_id) for token_id in order if int(token_id) in self.stop_ids), None)
+
+    def _is_legal(self, token_id: int, stop: bool, constraint: Constraint, state: Any) -> bool:
+        """Tell whether a token could be taken here, for the trace to show.
+
+        Args:
+            token_id: The id being described.
+            stop: Whether it is an ending marker.
+            constraint: The rule being enforced.
+            state: How far the answer has got.
+
+        Returns:
+            True if the decoder would be free to take it.
+        """
+        if stop:
+            return constraint.is_complete(state)
+        piece = self._bytes_of(token_id)
+        return bool(piece) and _consume(constraint, state, piece) is not None
+
+    def _trace_end(self, written: bytearray, reason: str) -> None:
+        """Report the finished answer, if this run is being traced.
+
+        Args:
+            written: The bytes generated so far.
+            reason: Why the loop stopped.
+        """
+        if self.tracer is not None:
+            self.tracer.end(written.decode("utf-8", errors="replace"), reason)
 
     def _bytes_of(self, token_id: int) -> bytes:
         """Return the bytes a token id writes.

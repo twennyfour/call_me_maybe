@@ -21,6 +21,7 @@ from .grammar import Choice, parameters_template
 from .io_utils import warn
 from .models import FunctionCall, FunctionDefinition, JsonType
 from .prompting import ChatLayout, arguments_prompt, selection_prompt, stop_token_ids
+from .trace import Tracer
 from .vocab import load_token_bytes
 
 DEFAULT_MODEL = "Qwen/Qwen3-0.6B"
@@ -104,7 +105,7 @@ class Pipeline(BaseModel):
         """
         names = tuple(definition.name for definition in self.definitions)
         written = selection_prompt(self.definitions, prompt, self.layout)
-        chosen = self.decoder.generate(written, Choice(options=names))
+        chosen = self.decoder.generate(written, Choice(options=names), "choosing a function")
         return next(definition for definition in self.definitions if definition.name == chosen)
 
     def _extract_arguments(self, definition: FunctionDefinition, prompt: str) -> Dict[str, Any]:
@@ -120,6 +121,7 @@ class Pipeline(BaseModel):
         written = self.decoder.generate(
             arguments_prompt(definition, prompt, self.layout),
             parameters_template(definition.parameters),
+            f"filling in the arguments of {definition.name}",
         )
         values: Dict[str, Any] = json.loads(written)
         return {name: _as_type(values[name], parameter.type) for name, parameter in definition.parameters.items()}
@@ -129,6 +131,7 @@ def build_pipeline(
     definitions: Sequence[FunctionDefinition],
     model_name: str = DEFAULT_MODEL,
     verbose: bool = False,
+    trace: bool = False,
 ) -> Pipeline:
     """Load the model and assemble everything needed to answer prompts.
 
@@ -136,6 +139,7 @@ def build_pipeline(
         definitions: Every function that may be chosen.
         model_name: The model to drive, named the way its host names it.
         verbose: Whether to report each answer on stderr.
+        trace: Whether to report every step of every generation on stderr.
 
     Returns:
         The ready pipeline.
@@ -147,7 +151,12 @@ def build_pipeline(
     table = _load_vocabulary(llm)
     layout = ChatLayout.for_model(llm)
     stop_ids = stop_token_ids(llm)
-    decoder = ConstrainedDecoder(llm=llm, token_bytes=tuple(table), stop_ids=stop_ids)
+    decoder = ConstrainedDecoder(
+        llm=llm,
+        token_bytes=tuple(table),
+        stop_ids=stop_ids,
+        tracer=Tracer() if trace else None,
+    )
     return Pipeline(decoder=decoder, definitions=tuple(definitions), layout=layout, verbose=verbose)
 
 

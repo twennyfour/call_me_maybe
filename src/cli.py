@@ -32,6 +32,7 @@ class RunConfig(BaseModel):
         output_path: The file to write the calls to.
         model_name: The model to drive.
         verbose: Whether to report each answer on stderr.
+        trace: Whether to report every step of every generation on stderr.
     """
 
     model_config = ConfigDict(extra="forbid", frozen=True, protected_namespaces=())
@@ -41,6 +42,7 @@ class RunConfig(BaseModel):
     output_path: Path = Field(default=DEFAULT_OUTPUT)
     model_name: str = Field(default=DEFAULT_MODEL, min_length=1)
     verbose: bool = False
+    trace: bool = False
 
 
 def parse_args(argv: Optional[Sequence[str]] = None) -> RunConfig:
@@ -93,6 +95,11 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> RunConfig:
         action="store_true",
         help="report each answer on stderr",
     )
+    parser.add_argument(
+        "--trace",
+        action="store_true",
+        help="report every step of every generation on stderr",
+    )
     return RunConfig.model_validate(vars(parser.parse_args(argv)))
 
 
@@ -109,7 +116,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         config = parse_args(argv)
         definitions = load_function_definitions(config.functions_definition)
         prompts = load_prompts(config.input_path)
-        pipeline = build_pipeline(definitions, config.model_name, config.verbose)
+        pipeline = build_pipeline(definitions, config.model_name, config.verbose, config.trace)
         write_results(config.output_path, pipeline.run(prompts))
     except (InputError, OutputError, PipelineError) as error:
         return _fail(str(error))
