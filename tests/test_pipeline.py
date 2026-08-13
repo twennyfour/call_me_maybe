@@ -17,19 +17,25 @@ from src.pipeline import Pipeline, _as_type
 PROMPTS = ["What is the sum of 2 and 3?", "Greet shrek", "Is 16 even?"]
 
 
-def build(token_bytes: Tuple[bytes, ...], definitions: List[FunctionDefinition], llm: Any = None) -> Pipeline:
+def build(
+    token_bytes: Tuple[bytes, ...],
+    definitions: List[FunctionDefinition],
+    llm: Any = None,
+    stop_ids: Tuple[int, ...] = (),
+) -> Pipeline:
     """Assemble a pipeline over a fake vocabulary and a fake model.
 
     Args:
         token_bytes: The bytes of every token id.
         definitions: The functions that may be chosen.
         llm: The fake model to drive, or None for one made of noise.
+        stop_ids: The ids the fake model ends a turn with.
 
     Returns:
         The pipeline to test.
     """
     model = llm if llm is not None else FakeModel(len(token_bytes))
-    decoder = ConstrainedDecoder(llm=model, token_bytes=token_bytes)
+    decoder = ConstrainedDecoder(llm=model, token_bytes=token_bytes, stop_ids=stop_ids)
     return Pipeline(decoder=decoder, definitions=tuple(definitions))
 
 
@@ -83,8 +89,8 @@ def test_a_name_that_begins_another_can_still_be_chosen(token_bytes: Tuple[bytes
     """A short name is reachable even when a longer one starts with it.
 
     Both names begin with fn_add, so nothing else can be written before it. The
-    model is rigged to want the token ending its turn, which writes no text and
-    is only allowed once a whole name stands, so the short name comes out.
+    model is rigged to want the id ending its turn, which it may only be given
+    once a whole name stands, so the short name comes out.
     """
     declared = [
         {
@@ -99,9 +105,11 @@ def test_a_name_that_begins_another_can_still_be_chosen(token_bytes: Tuple[bytes
         },
     ]
     definitions = [FunctionDefinition.model_validate(entry) for entry in declared]
-    llm = BiasedModel(len(token_bytes) + 1, favourite=len(token_bytes))
+    end_of_turn = len(token_bytes)
+    llm = BiasedModel(end_of_turn + 1, favourite=end_of_turn)
 
-    assert build(token_bytes, definitions, llm).answer(PROMPTS[0]).name == "fn_add"
+    pipeline = build(token_bytes, definitions, llm, stop_ids=(end_of_turn,))
+    assert pipeline.answer(PROMPTS[0]).name == "fn_add"
 
 
 def test_values_are_given_the_type_their_parameter_declares() -> None:

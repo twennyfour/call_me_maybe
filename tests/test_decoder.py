@@ -29,18 +29,24 @@ EXPECTED_TYPES: Dict[str, Tuple[type, ...]] = {
 }
 
 
-def build(token_bytes: Tuple[bytes, ...], llm: Any, budget: int = 128) -> ConstrainedDecoder:
+def build(
+    token_bytes: Tuple[bytes, ...],
+    llm: Any,
+    budget: int = 128,
+    stop_ids: Tuple[int, ...] = (),
+) -> ConstrainedDecoder:
     """Assemble a decoder over a fake vocabulary and a fake model.
 
     Args:
         token_bytes: The bytes of every token id.
         llm: The fake model to drive.
         budget: How many tokens one answer may take.
+        stop_ids: The ids the fake model ends a turn with.
 
     Returns:
         The decoder to test.
     """
-    return ConstrainedDecoder(llm=llm, token_bytes=token_bytes, max_new_tokens=budget)
+    return ConstrainedDecoder(llm=llm, token_bytes=token_bytes, stop_ids=stop_ids, max_new_tokens=budget)
 
 
 @pytest.mark.parametrize("seed", range(5))
@@ -84,6 +90,38 @@ def test_a_token_that_writes_nothing_is_never_taken(token_bytes: Tuple[bytes, ..
 
     written = decoder.generate("anything", Choice(options=("fn_greet",)))
     assert written == "fn_greet"
+
+
+def test_the_model_may_end_an_answer_the_rule_would_let_grow(token_bytes: Tuple[bytes, ...]) -> None:
+    """A name that begins a longer one is answerable, because the turn can end.
+
+    Both options share fn_greet, so the model reaches it whatever it wants. From
+    there it prefers its ending marker to spelling the longer name out.
+    """
+    end_of_turn = len(token_bytes)
+    llm = BiasedModel(end_of_turn + 1, favourite=end_of_turn)
+    decoder = build(token_bytes, llm, stop_ids=(end_of_turn,))
+
+    assert decoder.generate("anything", Choice(options=("fn_greet", "fn_greet_loudly"))) == "fn_greet"
+
+
+def test_the_ending_marker_cannot_cut_an_answer_short(token_bytes: Tuple[bytes, ...]) -> None:
+    """Wanting to stop counts for nothing while the rule is still unsatisfied."""
+    end_of_turn = len(token_bytes)
+    llm = BiasedModel(end_of_turn + 1, favourite=end_of_turn)
+    decoder = build(token_bytes, llm, budget=4096, stop_ids=(end_of_turn,))
+
+    written = decoder.generate("anything", parameters_template(PARAMETERS))
+    assert list(json.loads(written)) == list(PARAMETERS)
+
+
+def test_without_an_ending_marker_the_rule_alone_decides(token_bytes: Tuple[bytes, ...]) -> None:
+    """A model whose markers are unknown is driven by the rule, as before."""
+    end_of_turn = len(token_bytes)
+    llm = BiasedModel(end_of_turn + 1, favourite=end_of_turn)
+    decoder = build(token_bytes, llm)
+
+    assert decoder.generate("anything", Choice(options=("fn_greet", "fn_greet_loudly"))) == "fn_greet_loudly"
 
 
 def test_a_budget_too_small_is_reported(token_bytes: Tuple[bytes, ...]) -> None:

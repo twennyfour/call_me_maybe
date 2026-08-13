@@ -5,16 +5,20 @@ be checked: the layout the model expects, every function it may pick from, and
 every parameter it has to fill in.
 """
 
-from typing import Any, Iterable, List
+from typing import Any, Dict, Iterable, List
 
 import numpy as np
 
 from src.models import FunctionDefinition
-from src.prompting import ChatLayout, arguments_prompt, selection_prompt, signature
+from src.prompting import ChatLayout, arguments_prompt, selection_prompt, signature, stop_token_ids
 
 
 class ModelKnowing:
-    """A model that knows some markers as single tokens and not others."""
+    """A model that knows some markers as single tokens and not others.
+
+    Attributes:
+        ids: The id every known marker encodes to, one each.
+    """
 
     def __init__(self, markers: Iterable[str]) -> None:
         """Set up the fake.
@@ -22,7 +26,7 @@ class ModelKnowing:
         Args:
             markers: The markers this model was trained on.
         """
-        self.markers = set(markers)
+        self.ids: Dict[str, int] = {marker: 1000 + rank for rank, marker in enumerate(markers)}
 
     def encode(self, text: str) -> Any:
         """Encode text, as one token when it is a marker this model knows.
@@ -33,7 +37,7 @@ class ModelKnowing:
         Returns:
             The ids, shaped the way the real SDK shapes them.
         """
-        ids = [0] if text in self.markers else list(text.encode("utf-8"))
+        ids = [self.ids[text]] if text in self.ids else list(text.encode("utf-8"))
         return np.asarray([ids], dtype=np.int64)
 
 
@@ -55,6 +59,16 @@ def test_the_layout_is_read_off_the_model() -> None:
     assert qwen.turn_start == "<|im_start|>" and "<think>" in qwen.prelude
     assert chatty.turn_start == "<|im_start|>" and chatty.prelude == ""
     assert plain.turn_start == "" and plain.prelude == ""
+
+
+def test_the_ending_markers_are_read_off_the_model() -> None:
+    """The ids a turn may end on are the markers this model really knows."""
+    qwen = ModelKnowing(["<|im_end|>", "<|endoftext|>"])
+    chatty = ModelKnowing(["<|im_end|>"])
+
+    assert stop_token_ids(qwen) == (qwen.ids["<|im_end|>"], qwen.ids["<|endoftext|>"])
+    assert stop_token_ids(chatty) == (chatty.ids["<|im_end|>"],)
+    assert stop_token_ids(ModelKnowing([])) == ()
 
 
 def test_a_model_without_markers_is_asked_in_plain_text() -> None:
